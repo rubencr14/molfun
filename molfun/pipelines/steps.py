@@ -504,6 +504,9 @@ def load_dataset_step(state: StateDict) -> StateDict:
             pdb_dir=state.get("pdb_dir"),
             pdb_fmt=state.get("pdb_fmt", "cif"),
             categorical=state.get("categorical", False),
+            structure_path_col=state.get("structure_path_col", "structure_path"),
+            input_kind=state.get("input_kind"),
+            required_columns=state.get("required_columns", ()),
         )
     elif source == "inline":
         ds = PropertyDataset.from_inline(
@@ -526,6 +529,11 @@ def load_dataset_step(state: StateDict) -> StateDict:
     else:
         raise ValueError(f"Unknown source '{source}'. Available: 'csv', 'inline', 'fetch_csv'")
 
+    if "holdout_check" in state:
+        fraction, seed = state["holdout_check"]
+        train, _ = ds.split_indices(fraction, seed)
+        if state.get("categorical") and len(set(ds.targets[train])) < 2:
+            raise ValueError("The training split contains fewer than two classes")
     out = {**state, "dataset": ds}
     out.update(ds.to_dict())
     return out
@@ -619,12 +627,17 @@ def split_sklearn_step(state: StateDict) -> StateDict:
         state["sequences_train"], state["sequences_test"] (if sequences present)
     """
     import numpy as np
-    from sklearn.model_selection import train_test_split
+
+    from molfun.data.datasets.property import PropertyDataset
 
     y = np.asarray(state["y"])
-    train, test = train_test_split(
-        np.arange(len(y)), test_size=state.get("val_frac", 0.2), random_state=state.get("seed", 42)
+    dataset = PropertyDataset(
+        targets=y,
+        sequences=state.get("sequences", []),
+        pdb_ids=state.get("pdb_ids", []),
+        pdb_paths=state.get("pdb_paths", []),
     )
+    train, test = dataset.split_indices(state.get("val_frac", 0.2), state.get("seed", 42))
     result = dict(state)
     for name, indices in (("train", train), ("test", test)):
         result[f"indices_{name}"] = indices.tolist()

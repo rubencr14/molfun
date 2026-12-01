@@ -257,6 +257,43 @@ Paths to CSVs, structures and outputs are relative to the working directory.
 | `kinase_finetune.yaml` | RCSB human kinase structures and OpenFold weights | LoRA structure fine-tuning |
 | `gpcr_quick.yaml` | RCSB GPCR structures and OpenFold weights | Partial structure fine-tuning |
 
+#### Use your own measurements
+
+The three supervised recipes accept CSV or TSV. Each row represents one measurement.
+For stability, point the recipe at your table, target column and directory of structures.
+Run the same command without `--check-data` to train.
+
+```bash
+molfun run recipes/stability_head.yaml --data ensayos.csv \
+  --id-col estructura --target-col dg_medido --structures ./modelos --check-data
+```
+
+The reader matches IDs to PDB or mmCIF filenames in the directory. For files in
+multiple directories, include a `structure_path` column with paths relative to
+the table, or pass its name with `--structure-path-col`. For sequence recipes
+use `--sequence-col` and `--target-col`.
+
+Validation checks the columns, labels and required sequences or structure files
+before training. It reports row numbers for invalid records and checks that the
+requested holdout is possible. Rows sharing a supplied protein ID, sequence or
+resolved file stay together in the train/test split. Each measurement keeps its
+own label.
+
+```python
+from molfun.data.datasets import PropertyDataset
+from molfun.ml import PropertyHead
+
+data = PropertyDataset.from_csv(
+    "ensayos.csv", input_kind="structure", pdb_id_col="estructura",
+    target_col="dg_medido", pdb_dir="./modelos",
+)
+train, test = data.split(test_frac=0.2, seed=42)
+head = PropertyHead(head_type="linear", device="cuda").fit(train)
+predictions = head.predict(pdb_paths=test.pdb_paths)
+```
+
+With precomputed embeddings, use `head.fit(embeddings=X_train, y=y_train)`.
+
 ### Fine-Tune on Protein Structures (no labels needed)
 
 Fine-tune OpenFold directly on PDB coordinates using FAPE loss — no affinity labels required:

@@ -47,7 +47,7 @@ class StructureDataset(Dataset):
     def __init__(
         self,
         pdb_paths: list[str | Path],
-        labels: dict[str, float] | None = None,
+        labels: dict[str, float] | list[float] | None = None,
         featurizer=None,
         features_dir: str | Path | None = None,
         msa_provider=None,
@@ -55,7 +55,6 @@ class StructureDataset(Dataset):
         transform: Callable | None = None,
     ):
         self.paths = [Path(p) for p in pdb_paths]
-        self.labels = labels or {}
         self.featurizer = featurizer
         self.features_dir = Path(features_dir) if features_dir else None
         self.msa_provider = msa_provider
@@ -63,6 +62,11 @@ class StructureDataset(Dataset):
         self.transform = transform
 
         self._ids = [p.stem.split(".")[0].lower() for p in self.paths]
+        self._row_labels = labels if isinstance(labels, list) else None
+        if self._row_labels is None:
+            self.labels = labels or {}
+        else:
+            self.labels = dict(zip(self._ids, self._row_labels, strict=True))
         self._parser_cache: dict[str, object] = {}
 
     def __len__(self) -> int:
@@ -73,7 +77,11 @@ class StructureDataset(Dataset):
 
         features = self._load_features(idx, pdb_id)
 
-        label = self.labels.get(pdb_id, float("nan"))
+        label = (
+            self._row_labels[idx]
+            if self._row_labels is not None
+            else self.labels.get(pdb_id, float("nan"))
+        )
         label_t = torch.tensor([label], dtype=torch.float32)
 
         if self.transform is not None:

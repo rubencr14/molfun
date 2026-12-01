@@ -20,10 +20,10 @@ KINASES = ["1a9u", "1aq1", "1hck", "4bco"]
 GPCR = ["2rh1", "3eml", "3pbl", "4dkl"]
 
 
-def run_recipe(recipe, tmp_path, device="cpu"):
+def run_recipe(recipe, tmp_path, device="cpu", data_args=()):
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(recipe))
-    result = CliRunner().invoke(app, ["run", str(path), "--device", device])
+    result = CliRunner().invoke(app, ["run", str(path), "--device", device, *data_args])
     assert result.exit_code == 0, (result.output, result.exception)
 
 
@@ -73,12 +73,29 @@ def test_openfold_recipe(name, tmp_path, monkeypatch):
     torch.manual_seed(42)
     recipe = yaml.safe_load((RECIPES / f"{name}.yaml").read_text())
     steps = {step["name"]: step.setdefault("config", {}) for step in recipe["steps"]}
+    data_args = []
     if name == "stability_head":
-        data = steps["load_data"]
-        data["pdb_dir"] = str(cache)
-        csv = Path(data["targets_file"])
-        csv.parent.mkdir()
-        csv.write_text("pdb_id,delta_g\n" + "".join(f"{pid},{i}.5\n" for i, pid in enumerate(ids)))
+        inputs = tmp_path / "measurements"
+        inputs.mkdir()
+        csv = inputs / "measurements.tsv"
+        rows = ["sample\tfile\tmeasured"]
+        for i, pid in enumerate(ids):
+            folder = inputs / str(i % 2)
+            folder.mkdir(exist_ok=True)
+            filename = folder / f"{pid}.mmcif"
+            filename.symlink_to(cache / f"{pid}.cif")
+            rows.append(f"{pid}\t{filename.relative_to(inputs)}\t{i}.5")
+        csv.write_text("\n".join(rows))
+        data_args = [
+            "--data",
+            str(csv),
+            "--id-col",
+            "sample",
+            "--target-col",
+            "measured",
+            "--structure-path-col",
+            "file",
+        ]
         steps["extract_embeddings"]["max_seq_len"] = 12
         steps["train_head"]["epochs"] = 1
     else:
@@ -86,7 +103,7 @@ def test_openfold_recipe(name, tmp_path, monkeypatch):
         steps["build_dataset"]["max_seq_len"] = 12
         steps["train"].update(epochs=1, warmup=0)
 
-    run_recipe(recipe, tmp_path, device)
+    run_recipe(recipe, tmp_path, device, data_args)
     if name == "stability_head":
         model = load_model(steps["save"]["model_path"])
         split = json.loads((Path(recipe["checkpoint_dir"]) / "state_after_split.json").read_text())
@@ -107,8 +124,18 @@ def test_openfold_recipe(name, tmp_path, monkeypatch):
             (eval_dir / Path(filename).name).symlink_to(filename)
         checkpoint = steps["save"]["checkpoint_dir"]
         result = CliRunner().invoke(
-            app, ["eval", checkpoint, "--pdbs", str(eval_dir), "--max-seq-len", "12",
-                  "--device", device, "--json"]
+            app,
+            [
+                "eval",
+                checkpoint,
+                "--pdbs",
+                str(eval_dir),
+                "--max-seq-len",
+                "12",
+                "--device",
+                device,
+                "--json",
+            ],
         )
         assert result.exit_code == 0, (result.output, result.exception)
         scores = json.loads(result.stdout)

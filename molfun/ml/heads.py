@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from molfun.data.datasets.property import PropertyDataset
+
 # ------------------------------------------------------------------
 # Embedding extraction (backbone-agnostic)
 # ------------------------------------------------------------------
@@ -167,15 +169,15 @@ class PropertyHead:
 
     def fit(
         self,
-        pdb_paths: list[str],
-        y,
+        pdb_paths: list[str] | PropertyDataset | None = None,
+        y=None,
         embeddings: np.ndarray | None = None,
     ):
         """
         Fit the head on structure embeddings.
 
         Args:
-            pdb_paths: Paths to PDB/CIF files (ignored if embeddings given).
+            pdb_paths: Structure paths or a PropertyDataset with targets.
             y: Target values.
             embeddings: Pre-computed embeddings [N, D].
                         If None, extracted from backbone.
@@ -183,6 +185,28 @@ class PropertyHead:
         Returns:
             self
         """
+        if isinstance(pdb_paths, PropertyDataset):
+            if y is not None:
+                raise ValueError("Pass targets in the dataset or as y, not both")
+            y = pdb_paths.targets
+            pdb_paths = pdb_paths.pdb_paths
+        if y is None:
+            raise ValueError("Provide y or a PropertyDataset with targets")
+        y = np.asarray(y)
+        inputs = embeddings if embeddings is not None else pdb_paths
+        if inputs is None or not len(inputs):
+            raise ValueError("Provide structure paths or embeddings")
+        if y.shape not in {(len(inputs),), (len(inputs), 1)}:
+            raise ValueError("Provide one target per input")
+        y = y.reshape(-1)
+        if self.task == "regression":
+            y = np.asarray(y, dtype=np.float64)
+            if not np.isfinite(y).all():
+                raise ValueError("Regression targets must be finite")
+        if embeddings is not None:
+            embeddings = np.asarray(embeddings)
+            if embeddings.ndim != 2 or not embeddings.shape[1] or not np.isfinite(embeddings).all():
+                raise ValueError("Provide a finite two-dimensional embedding matrix")
         if embeddings is None:
             embeddings = extract_embeddings(
                 pdb_paths,
@@ -193,7 +217,6 @@ class PropertyHead:
                 max_seq_len=getattr(self, "max_seq_len", 256),
             )
 
-        y = np.asarray(y)
         if self.head_type == "mlp" and self.task == "classification":
             classes, encoded = np.unique(y, return_inverse=True)
             n_classes = self.head_params.get("n_classes", len(classes))

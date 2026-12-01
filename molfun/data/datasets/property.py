@@ -47,11 +47,46 @@ Usage::
 from __future__ import annotations
 
 import csv as _csv
-import io
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+
+_STRUCTURE_SUFFIXES = {".pdb", ".cif", ".mmcif"}
+
+
+def _index_structures(directory: Path) -> dict[str, list[Path]]:
+    files = {}
+    if directory.is_dir():
+        for path in directory.iterdir():
+            if path.suffix.lower() in _STRUCTURE_SUFFIXES and path.is_file():
+                files.setdefault(path.stem.casefold(), []).append(path)
+    return files
+
+
+def _find_structure(pid, directory, fmt, index):
+    preferred = directory / f"{pid}.{fmt}"
+    matches = index.get(pid.casefold(), [])
+    if preferred in matches or not matches:
+        return preferred
+    if len(matches) > 1:
+        raise ValueError(f"multiple structures match {pid}; supply an explicit structure path")
+    return matches[0]
+
+
+def _structure_error(path: Path) -> str | None:
+    if not path.is_file():
+        return f"structure file not found: {path}"
+    if path.suffix.lower() not in _STRUCTURE_SUFFIXES:
+        return f"expected PDB or mmCIF: {path}"
+    from molfun.data.parsers import auto_parser
+
+    try:
+        if not auto_parser(str(path)).parse_file(str(path)).sequence:
+            return f"no residues found in {path}"
+    except Exception as exc:
+        return f"cannot read structure {path}: {exc}"
+    return None
 
 
 @dataclass
@@ -123,73 +158,111 @@ class PropertyDataset:
         pdb_dir: str | Path | None = None,
         pdb_fmt: str = "cif",
         categorical: bool = False,
+        structure_path_col: str = "structure_path",
+        input_kind: str | None = None,
+        required_columns: tuple[str, ...] = (),
     ) -> PropertyDataset:
-        """
-        Load dataset from a CSV/TSV file.
+        """Load CSV/TSV. Set input_kind to 'sequence' or 'structure' to validate supervised inputs.
 
-        Flexible: any combination of columns is supported. Missing columns
-        are simply left empty.
-
-        Args:
-            csv_path: Path to CSV/TSV file.
-            sequence_col: Column name for sequences.
-            target_col: Column name for target values.
-            pdb_id_col: Column name for PDB identifiers.
-            sep: Separator (auto-detected if None).
-            pdb_dir: If given, resolves PDB paths from pdb_id column.
-            pdb_fmt: PDB file extension ("cif" or "pdb").
+        Paths in structure_path_col are relative to the table. Otherwise structures
+        are located under pdb_dir using the PDB ID and pdb_fmt. Without input_kind,
+        missing optional columns are allowed, including for unlabeled inference.
         """
         path = Path(csv_path)
-        if not path.exists():
-            raise FileNotFoundError(f"CSV file not found: {csv_path}")
-
-        text = path.read_text()
-        if sep is None:
-            sep = "\t" if "\t" in text.split("\n")[0] else ","
-
-        reader = _csv.DictReader(io.StringIO(text), delimiter=sep)
-        rows = list(reader)
-        if not rows:
-            raise ValueError(f"Empty CSV file: {csv_path}")
-
-        cols = set(rows[0].keys())
-
-        sequences = []
-        targets_list = []
-        pdb_ids = []
-        pdb_paths = []
-        metadata = []
-
-        has_seq = sequence_col in cols
-        has_target = target_col in cols
-        has_pdb = pdb_id_col in cols
-        pdb_dir_path = Path(pdb_dir) if pdb_dir else None
-
-        for row in rows:
-            if has_seq:
-                sequences.append(row[sequence_col])
-            if has_target:
-                targets_list.append(row[target_col] if categorical else float(row[target_col]))
-            if has_pdb:
-                pid = row[pdb_id_col].strip()
-                pdb_ids.append(pid)
-                if pdb_dir_path:
-                    pdb_paths.append(pdb_dir_path / f"{pid}.{pdb_fmt}")
-
-            extra = {
-                k: v for k, v in row.items() if k not in (sequence_col, target_col, pdb_id_col)
-            }
-            if extra:
-                metadata.append(extra)
-
-        return cls(
-            sequences=sequences,
-            targets=np.asarray(targets_list) if targets_list else None,
-            pdb_ids=pdb_ids,
-            pdb_paths=pdb_paths,
-            target_name=target_col if has_target else "target",
-            metadata=metadata,
-        )
+        if input_kind not in (None, "sequence", "structure"):
+            raise ValueError(f"Unknown input_kind: {input_kind}")
+        ds = cls()
+        targets = []
+        problems = []
+        total = 0
+        checked_paths = {}
+        directory = Path(pdb_dir) if pdb_dir else None
+        index = _index_structures(directory) if directory and input_kind == "structure" else {}
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            if sep is None:
+                sep = "\t" if "\t" in stream.readline() else ","
+                stream.seek(0)
+            reader = _csv.DictReader(stream, delimiter=sep)
+            fields = reader.fieldnames or []
+            if not fields:
+                raise ValueError(f"Empty CSV file: {path}")
+            if len(fields) != len(set(fields)):
+                raise ValueError(f"Duplicate column names in {path}: {fields}")
+            required = list(required_columns)
+            if input_kind:
+                required.append(target_col)
+            if input_kind == "sequence":
+                required.append(sequence_col)
+            missing = [key for key in dict.fromkeys(required) if key not in fields]
+            if missing:
+                raise ValueError(f"Missing columns {missing} in {path}. Available: {fields}")
+            if input_kind == "structure" and structure_path_col not in fields:
+                if pdb_id_col not in fields or pdb_dir is None:
+                    raise ValueError(
+                        f"Provide '{structure_path_col}' or '{pdb_id_col}' and --structures"
+                    )
+            for row in reader:
+                total += 1
+                errors = []
+                if None in row:
+                    errors.append("too many fields")
+                seq = (row.get(sequence_col) or "").strip().upper()
+                pid = (row.get(pdb_id_col) or "").strip()
+                if input_kind == "sequence" and (not seq or not seq.isascii() or not seq.isalpha()):
+                    errors.append(f"{sequence_col}: expected a protein sequence")
+                if target_col in fields:
+                    label = (row.get(target_col) or "").strip()
+                    try:
+                        value = label if categorical else float(label)
+                        if not label or (not categorical and not np.isfinite(value)):
+                            raise ValueError
+                        targets.append(value)
+                    except ValueError:
+                        expected = "a class label" if categorical else "a finite number"
+                        errors.append(f"{target_col}: expected {expected}, got {label!r}")
+                if sequence_col in fields:
+                    ds.sequences.append(seq)
+                if pdb_id_col in fields:
+                    ds.pdb_ids.append(pid)
+                location = (row.get(structure_path_col) or "").strip()
+                structure = None
+                if location:
+                    structure = path.absolute().parent / location
+                elif pid and directory:
+                    try:
+                        structure = _find_structure(pid, directory, pdb_fmt, index)
+                    except ValueError as exc:
+                        errors.append(str(exc))
+                elif input_kind == "structure" or structure_path_col in fields:
+                    errors.append(f"missing structure path or {pdb_id_col}")
+                if structure is not None:
+                    ds.pdb_paths.append(structure)
+                    if input_kind == "structure":
+                        if structure not in checked_paths:
+                            checked_paths[structure] = _structure_error(structure)
+                        if checked_paths[structure]:
+                            errors.append(checked_paths[structure])
+                extra = {
+                    k: v
+                    for k, v in row.items()
+                    if k not in (sequence_col, target_col, pdb_id_col, structure_path_col)
+                }
+                if extra:
+                    ds.metadata.append(extra)
+                if errors:
+                    problems.append(f"Row {reader.line_num}: " + "; ".join(errors))
+        if not total:
+            raise ValueError(f"Empty CSV file: {path}")
+        if problems:
+            invalid = len(problems)
+            raise ValueError(
+                f"{path}: {total} rows, {total - invalid} valid, {invalid} invalid\n"
+                + "\n".join(problems)
+            )
+        if targets:
+            ds.targets = np.asarray(targets)
+            ds.target_name = target_col
+        return ds
 
     @classmethod
     def from_fetch_and_csv(
@@ -210,18 +283,19 @@ class PropertyDataset:
         if not csv_ds.has_targets:
             raise ValueError(f"CSV has no '{target_col}' column")
 
-        label_map = {pid.upper(): t for pid, t in zip(csv_ds.pdb_ids, csv_ds.targets)}
-
+        labels = {}
+        for pid, target in zip(csv_ds.pdb_ids, csv_ds.targets):
+            labels.setdefault(pid.upper(), []).append(target)
         matched_paths = []
         matched_ids = []
         matched_targets = []
-        for p in pdb_paths:
-            p = Path(p)
-            pid = p.stem.split(".")[0].upper()
-            if pid in label_map:
-                matched_paths.append(p)
+        for filename in pdb_paths:
+            path = Path(filename)
+            pid = path.stem.split(".")[0].upper()
+            for value in labels.get(pid, []):
+                matched_paths.append(path)
                 matched_ids.append(pid)
-                matched_targets.append(label_map[pid])
+                matched_targets.append(value)
 
         return cls(
             pdb_paths=matched_paths,
@@ -280,13 +354,47 @@ class PropertyDataset:
         """
         Random train/test split. Returns two new PropertyDataset instances.
         """
-        rng = np.random.RandomState(seed)
-        n = len(self)
-        indices = rng.permutation(n)
-        split_idx = int(n * (1 - test_frac))
-        train_idx = indices[:split_idx]
-        test_idx = indices[split_idx:]
-        return self._subset(train_idx), self._subset(test_idx)
+        train, test = self.split_indices(test_frac, seed)
+        return self._subset(train), self._subset(test)
+
+    def protein_groups(self) -> list[int]:
+        """Rows sharing an ID, sequence, or resolved file belong to one group."""
+        parents = list(range(len(self)))
+
+        def root(i):
+            while parents[i] != i:
+                parents[i] = parents[parents[i]]
+                i = parents[i]
+            return i
+
+        for values in (self.pdb_ids, self.sequences, self.pdb_paths):
+            if not len(values):
+                continue
+            if len(values) != len(self):
+                raise ValueError("Provide one protein identifier per row")
+            seen = {}
+            for i, value in enumerate(values):
+                if value:
+                    key = (
+                        Path(value).resolve()
+                        if values is self.pdb_paths
+                        else str(value).strip().upper()
+                    )
+                    parents[root(i)] = root(seen.setdefault(key, i))
+        return [root(i) for i in range(len(self))]
+
+    def split_indices(self, test_frac: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+        """Randomly split distinct proteins, keeping all their measurements together."""
+        groups = np.asarray(self.protein_groups())
+        unique = np.unique(groups)
+        if not 0 < test_frac < 1:
+            raise ValueError("The test fraction must be between zero and one")
+        n_test = int(np.ceil(len(unique) * test_frac))
+        if not 0 < n_test < len(unique):
+            raise ValueError(f"Too few distinct proteins ({len(unique)}) for this split")
+        shuffled = np.random.RandomState(seed).permutation(unique)
+        test_mask = np.isin(groups, shuffled[:n_test])
+        return np.flatnonzero(~test_mask), np.flatnonzero(test_mask)
 
     def _subset(self, indices) -> PropertyDataset:
         return PropertyDataset(
@@ -309,10 +417,7 @@ class PropertyDataset:
         if not self.pdb_paths:
             raise ValueError("Cannot convert to StructureDataset without pdb_paths")
 
-        labels = {}
-        if self.has_targets and self.pdb_ids:
-            labels = dict(zip(self.pdb_ids, self.targets))
-
+        labels = self.targets.tolist() if self.has_targets else None
         return StructureDataset(
             pdb_paths=[str(p) for p in self.pdb_paths],
             labels=labels,
@@ -327,6 +432,10 @@ class PropertyDataset:
         """
         from molfun.data.datasets.affinity import AffinityDataset
         from molfun.data.sources.affinity import AffinityRecord
+
+        if self.pdb_paths and self.has_targets:
+            kwargs.pop("fmt", None)  # Paths already specify the format.
+            return AffinityDataset(self.to_structure_dataset(**kwargs))
 
         if not self.pdb_ids or not self.has_targets:
             raise ValueError("Need pdb_ids and targets for AffinityDataset")

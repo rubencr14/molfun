@@ -14,6 +14,7 @@ steps:
     fn: molfun.pipelines.steps.load_dataset_step
     config:
       source: csv
+      input_kind: structure
       pdb_dir: data/stability
       targets_file: data/stability_labels.csv   # your CSV here
       pdb_id_col: pdb_id

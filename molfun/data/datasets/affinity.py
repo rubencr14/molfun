@@ -67,7 +67,7 @@ class AffinityDataset(Dataset):
             transform: Optional transform on feature dicts.
         """
         pdb_dir = Path(pdb_dir)
-        labels = {}
+        labels = []
         pdb_paths = []
 
         for rec in records:
@@ -84,7 +84,7 @@ class AffinityDataset(Dataset):
             if not path.exists():
                 continue
             pdb_paths.append(path)
-            labels[rec.pdb_id] = rec.affinity
+            labels.append(rec.affinity)
 
         if not pdb_paths:
             raise FileNotFoundError(
