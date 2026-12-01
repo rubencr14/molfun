@@ -244,6 +244,19 @@ Heads     : affinity, structure
 Strategies: lora, partial, full, head_only
 ```
 
+### YAML recipes
+
+Run a recipe with `molfun run recipes/<name>.yaml`. Add `--dry-run` to inspect its steps.
+Paths to CSVs, structures and outputs are relative to the working directory.
+
+| Recipe | Inputs | Task |
+|--------|--------|------|
+| `affinity_rf.yaml` | `data/affinity_labels.csv` with `sequence,kd_nm` | Random forest regression |
+| `family_classifier_svm.yaml` | `data/protein_families.csv` with `sequence,family` | SVM classification |
+| `stability_head.yaml` | `data/stability_labels.csv` with `pdb_id,delta_g` and matching `data/stability/<pdb_id>.cif` files | Train an MLP on frozen OpenFold embeddings and evaluate held-out structures |
+| `kinase_finetune.yaml` | RCSB human kinase structures and OpenFold weights | LoRA structure fine-tuning |
+| `gpcr_quick.yaml` | RCSB GPCR structures and OpenFold weights | Partial structure fine-tuning |
+
 ### Fine-Tune on Protein Structures (no labels needed)
 
 Fine-tune OpenFold directly on PDB coordinates using FAPE loss — no affinity labels required:

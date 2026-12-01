@@ -122,6 +122,7 @@ class PropertyDataset:
         sep: str | None = None,
         pdb_dir: str | Path | None = None,
         pdb_fmt: str = "cif",
+        categorical: bool = False,
     ) -> PropertyDataset:
         """
         Load dataset from a CSV/TSV file.
@@ -168,7 +169,7 @@ class PropertyDataset:
             if has_seq:
                 sequences.append(row[sequence_col])
             if has_target:
-                targets_list.append(float(row[target_col]))
+                targets_list.append(row[target_col] if categorical else float(row[target_col]))
             if has_pdb:
                 pid = row[pdb_id_col].strip()
                 pdb_ids.append(pid)
@@ -183,7 +184,7 @@ class PropertyDataset:
 
         return cls(
             sequences=sequences,
-            targets=np.array(targets_list, dtype=np.float64) if targets_list else None,
+            targets=np.asarray(targets_list) if targets_list else None,
             pdb_ids=pdb_ids,
             pdb_paths=pdb_paths,
             target_name=target_col if has_target else "target",

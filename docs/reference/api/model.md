@@ -179,7 +179,7 @@ Persist and restore model checkpoints.
 
 ```python
 model.save("./checkpoints/epoch_10")
-model = MolfunStructureModel.load("./checkpoints/epoch_10")
+model = MolfunStructureModel.from_checkpoint("./checkpoints/epoch_10")
 ```
 
 ---

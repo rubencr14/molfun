@@ -75,7 +75,7 @@ print("=" * 70)
 print("\n[1/6] Building custom model...")
 
 # In a real run you would load your trained checkpoint:
-#   model_custom = MolfunStructureModel.load("runs/kinase_lora/checkpoint", device=DEVICE)
+#   model_custom = MolfunStructureModel.from_checkpoint("runs/kinase_lora/checkpoint", device=DEVICE)
 #
 # For this example, we build from scratch to keep it self-contained:
 builder = ModelBuilder(

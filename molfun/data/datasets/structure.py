@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import Dataset
 
+from molfun.constants import AA_TO_IDX
 from molfun.data.parsers import PDBParser, auto_parser
 
 
@@ -149,6 +150,22 @@ def collate_structure_batch(batch: list[tuple[dict, torch.Tensor]]) -> tuple[dic
     features_list, labels = zip(*batch)
     labels = torch.stack(labels)
 
+    if "target_feat" in features_list[0]:
+        # OpenFold features already carry all atom, MSA, template and recycling axes.
+        # Pad to the largest shape in the batch; masks are zero in padded regions.
+        result = {}
+        for key in features_list[0]:
+            values = [item[key] for item in features_list]
+            if all(value.shape == values[0].shape for value in values):
+                result[key] = torch.stack(values)
+                continue
+            shape = tuple(max(sizes) for sizes in zip(*(v.shape for v in values)))
+            padded = values[0].new_zeros((len(values), *shape))
+            for i, value in enumerate(values):
+                padded[(i, *(slice(0, size) for size in value.shape))] = value
+            result[key] = padded
+        return result, labels
+
     max_len = max(f["seq_length"].item() for f in features_list)
     B = len(features_list)
 
@@ -156,6 +173,7 @@ def collate_structure_batch(batch: list[tuple[dict, torch.Tensor]]) -> tuple[dic
     mask = torch.zeros(B, max_len)
     residue_index = torch.zeros(B, max_len, dtype=torch.long)
     sequences = []
+    aatype = torch.full((B, max_len), AA_TO_IDX["X"], dtype=torch.long)
 
     for i, feat in enumerate(features_list):
         L = feat["seq_length"].item()
@@ -163,9 +181,11 @@ def collate_structure_batch(batch: list[tuple[dict, torch.Tensor]]) -> tuple[dic
         mask[i, :L] = feat["all_atom_mask"]
         residue_index[i, :L] = feat["residue_index"]
         sequences.append(feat["sequence"])
+        aatype[i, :L] = torch.tensor([AA_TO_IDX.get(aa, 20) for aa in feat["sequence"]])
 
     result = {
         "sequences": sequences,
+        "aatype": aatype,
         "all_atom_positions": positions,
         "all_atom_mask": mask,
         "residue_index": residue_index,

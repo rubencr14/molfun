@@ -28,9 +28,10 @@ steps:
   - name: train
     fn: molfun.pipelines.steps.train_step
     config:
-      strategy: head_only
+      strategy: partial
+      unfreeze: 1
       epochs: 5
-      lr: 1e-3
+      lr: 1.0e-3
       head: structure
 
   - name: save

@@ -78,16 +78,37 @@ class ModelBuilder:
 
     def build(self) -> BuiltModel:
         """Assemble and return the model."""
-        embedder = EMBEDDER_REGISTRY.build(self.embedder_name, **self.embedder_config)
-
+        embedder_config = dict(self.embedder_config)
+        block_config = dict(self.block_config)
+        sm_config = dict(self.sm_config)
+        block_dim = "d_msa" if self.block_name == "evoformer" else "d_single"
+        if self.embedder_name in {"input", "esm"}:
+            if block_dim in block_config:
+                embedder_config.setdefault("d_single", block_config[block_dim])
+            if "d_pair" in block_config:
+                embedder_config.setdefault("d_pair", block_config["d_pair"])
+            if self.embedder_name == "input" and "d_single" in embedder_config:
+                embedder_config.setdefault("d_msa", embedder_config["d_single"])
+        embedder = EMBEDDER_REGISTRY.build(self.embedder_name, **embedder_config)
+        single_dim = embedder_config.get("d_msa", embedder.d_single)
+        if self.block_name in {"evoformer", "pairformer", "simple_transformer"}:
+            block_config.setdefault(block_dim, single_dim)
+            if self.block_name != "simple_transformer":
+                block_config.setdefault("d_pair", embedder.d_pair)
         blocks = nn.ModuleList(
-            [
-                BLOCK_REGISTRY.build(self.block_name, **self.block_config)
-                for _ in range(self.n_blocks)
-            ]
+            BLOCK_REGISTRY.build(self.block_name, **block_config) for _ in range(self.n_blocks)
         )
-
-        sm = STRUCTURE_MODULE_REGISTRY.build(self.sm_name, **self.sm_config)
+        if blocks and (
+            blocks[0].d_single != single_dim or blocks[0].d_pair not in (0, embedder.d_pair)
+        ):
+            raise ValueError("Incompatible single or pair dimensions between embedder and block")
+        if self.sm_name in {"ipa", "diffusion"}:
+            sm_config.setdefault("d_single", single_dim)
+            if embedder.d_pair:
+                sm_config.setdefault("d_pair", embedder.d_pair)
+        sm = STRUCTURE_MODULE_REGISTRY.build(self.sm_name, **sm_config)
+        if embedder.d_pair and (sm.d_single != single_dim or sm.d_pair != embedder.d_pair):
+            raise ValueError("Incompatible single or pair dimensions for the structure module")
 
         return BuiltModel(
             embedder=embedder,
@@ -147,22 +168,13 @@ class BuiltModel(BaseAdapter):
         single = emb_out.single
         pair = emb_out.pair
 
-        # Blocks may expect 3D [B, L, D] (Pairformer, SimpleTransformer) or
-        # 4D [B, N, L, D] (Evoformer). Adapt the embedder output to match.
-        (
-            len(self.blocks) > 0
-            and hasattr(self.blocks[0], "d_pair")
-            and not isinstance(self.blocks[0], type(None))
-            and single.dim() == 4
-        )
-
+        use_msa = self._config.get("block", {}).get("name") == "evoformer"
         for block in self.blocks:
-            # Squeeze MSA dim for blocks that expect [B, L, D]
-            inp = (
-                single[:, 0]
-                if (single.dim() == 4 and block.d_pair >= 0 and single.shape[1] == 1)
-                else single
-            )
+            inp = single
+            if use_msa and single.dim() == 3:
+                inp = single.unsqueeze(1)
+            elif not use_msa and single.dim() == 4:
+                inp = single[:, 0]
             out = block(inp, pair=pair)
             single = out.single
             if out.pair is not None:

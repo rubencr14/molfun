@@ -31,6 +31,12 @@ def run(
     else:
         logging.basicConfig(level=logging.INFO, format="%(message)s")
 
+    if not recipe.exists() and recipe.parent == Path("recipes"):
+        from importlib.resources import files
+
+        packaged = files("molfun").joinpath("recipes", recipe.name)
+        if packaged.is_file():
+            recipe = Path(str(packaged))
     if not recipe.exists():
         typer.echo(f"Recipe not found: {recipe}", err=True)
         raise typer.Exit(code=1)

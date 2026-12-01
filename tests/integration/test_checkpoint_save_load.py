@@ -3,15 +3,10 @@ Integration test: Train → Save → Load → Verify predictions match.
 
 Tests checkpoint persistence for both standard and LoRA models.
 
-Note: MolfunStructureModel.save() persists the head and PEFT adapter
-weights, not the full trunk. So to verify round-trip accuracy we must
-use the *same* trunk instance (or a shared base model) and only reload
-the head/PEFT weights on top.
 """
 
 import pytest
 import torch
-import copy
 
 from molfun.training import HeadOnlyFinetune, LoRAFinetune
 from tests.integration.conftest import build_custom_model, make_loader, SEQ_LEN
@@ -129,3 +124,41 @@ class TestModelSummaryPersistence:
 
         summary_post = model.summary()
         assert summary_post["strategy"]["strategy"] == "HeadOnlyFinetune"
+
+
+@pytest.mark.parametrize("strategy_name", ["head_only", "lora", "partial", "full"])
+def test_reconstruct_in_fresh_model(strategy_name, tmp_path):
+    from molfun.models.structure import MolfunStructureModel
+    from molfun.training import FullFinetune, PartialFinetune
+
+    strategy = {
+        "head_only": HeadOnlyFinetune, "lora": LoRAFinetune,
+        "partial": PartialFinetune, "full": FullFinetune,
+    }[strategy_name](amp=False, lr=1e-3)
+    model = build_custom_model()
+    model.fit(make_loader(), strategy=strategy, epochs=1)
+    model.save(tmp_path)
+    restored = MolfunStructureModel.from_checkpoint(tmp_path)
+    batch = _test_input()
+    torch.testing.assert_close(_predict(restored, batch), _predict(model, batch))
+    for key, value in model.adapter.state_dict().items():
+        torch.testing.assert_close(restored.adapter.state_dict()[key], value)
+
+
+def test_best_checkpoint_exports_ema_and_resumes_live_weights(tmp_path):
+    from molfun.models.structure import MolfunStructureModel
+
+    model = build_custom_model()
+    loader = make_loader()
+    strategy = HeadOnlyFinetune(lr=0.01, ema_decay=0.8, amp=False)
+    history = strategy.fit(model, loader, loader, epochs=1, checkpoint_dir=tmp_path, verbose=False)
+    best = tmp_path / "best"
+    restored = MolfunStructureModel.from_checkpoint(best)
+    batch = next(iter(loader))[0]
+    loss = torch.stack([
+        (_predict(restored, inputs) - targets).square().mean() for inputs, targets in loader
+    ]).mean()
+    assert loss.item() == pytest.approx(history[0]["val_loss"])
+    fresh_strategy = HeadOnlyFinetune(lr=0.01, ema_decay=0.8, amp=False)
+    assert fresh_strategy.fit(restored, loader, epochs=1, resume_from=best, verbose=False) == []
+    torch.testing.assert_close(_predict(restored, batch), _predict(model, batch))
