@@ -66,8 +66,6 @@ class LoRAFinetune(HeadOnlyFinetune):
         return ["linear_q", "linear_v"]
 
     def _setup_impl(self, model) -> None:
-        super()._setup_impl(model)
-
         target_modules = self._resolve_target_modules(model)
 
         peft = MolfunPEFT.lora(
@@ -77,6 +75,20 @@ class LoRAFinetune(HeadOnlyFinetune):
             target_modules=target_modules,
             use_hf=self.use_hf,
         )
+        if model._peft is not None:
+            current = model._peft
+            if (current.method, current.config, current.use_hf) != (
+                peft.method,
+                peft.config,
+                peft.use_hf,
+            ):
+                raise ValueError("The requested LoRA strategy differs from the restored adapter")
+            params = current.trainable_parameters()
+            super()._setup_impl(model)
+            for param in params:
+                param.requires_grad_(True)
+            return
+        super()._setup_impl(model)
         peft.apply(model.adapter.peft_target_module)
         model._peft = peft
 

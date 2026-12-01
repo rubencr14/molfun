@@ -34,7 +34,7 @@ steps:
     config:
       strategy: lora
       epochs: 20
-      lr: 2e-4
+      lr: 2.0e-4
       rank: 8
       warmup: 50
       head: structure

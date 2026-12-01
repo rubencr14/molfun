@@ -39,7 +39,6 @@ jobs:
         run: |
           KMP_DUPLICATE_LIB_OK=TRUE pytest \
             --ignore=tests/kernels \
-            --ignore=tests/integration \
             --ignore=tests/agents \
             -q
       - name: Run tests with coverage (3.12 only)
@@ -47,7 +46,6 @@ jobs:
         run: |
           KMP_DUPLICATE_LIB_OK=TRUE pytest \
             --ignore=tests/kernels \
-            --ignore=tests/integration \
             --ignore=tests/agents \
             --cov=molfun --cov-report=xml -q
       - name: Upload coverage
@@ -75,4 +73,4 @@ jobs:
         run: |
           pip install dist/*.whl
           python -c "import molfun; print(f'molfun installed OK')"
-          molfun info || true
+          molfun info

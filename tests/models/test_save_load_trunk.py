@@ -28,6 +28,7 @@ def test_full_finetune_roundtrip(make_model, tmp_path):
         for p in trained.adapter.parameters():
             p.add_(1.0)
     trained.save(str(tmp_path / "ckpt"))
+    assert not (tmp_path / "ckpt" / "model.pt").exists()
 
     torch.manual_seed(1)
     fresh = make_model()

@@ -13,6 +13,7 @@ steps:
     fn: molfun.pipelines.steps.load_dataset_step
     config:
       source: csv
+      input_kind: sequence
       targets_file: data/affinity_labels.csv   # your CSV here
       sequence_col: sequence
       target_col: kd_nm

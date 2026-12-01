@@ -37,6 +37,7 @@ def test_lora_checkpoint_loads_into_fresh_model(make_model, tmp_path, use_hf):
     x = torch.randn(3, 4)
     expected = _trunk_output(trained, x)
     trained.save(str(tmp_path / "ckpt"))
+    assert not (tmp_path / "ckpt" / "model.pt").exists()
 
     torch.manual_seed(0)  # same base weights, as from_pretrained would give
     fresh = make_model()

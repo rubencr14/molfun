@@ -29,13 +29,24 @@ def eval_model(
 
     from molfun.models.structure import MolfunStructureModel
 
-    typer.echo(f"Loading model from {checkpoint}...")
-    model = MolfunStructureModel.load(str(checkpoint), device=device)
+    if not json_output:
+        typer.echo(f"Loading model from {checkpoint}...")
+    model = MolfunStructureModel.from_checkpoint(str(checkpoint), device=device)
 
-    loader = _build_eval_loader(pdbs, data, max_seq_len, batch_size)
-    typer.echo(f"Evaluating on {len(loader.dataset)} samples...")
+    featurizer = None
+    if model.name == "openfold":
+        from molfun.backends.openfold import OpenFoldFeaturizer
 
-    metrics = _evaluate(model, loader)
+        featurizer = OpenFoldFeaturizer(model._config, max_seq_len=max_seq_len)
+    if data is None and model._head_name != "structure":
+        raise typer.BadParameter("--data with labels is required to evaluate a property head")
+    loader = _build_eval_loader(pdbs, data, max_seq_len, batch_size, featurizer)
+    if not json_output:
+        typer.echo(f"Evaluating on {len(loader.dataset)} samples...")
+
+    from molfun.benchmarks.evaluator import evaluate_finetuned_model
+
+    metrics = evaluate_finetuned_model(model, loader)
 
     if json_output:
         typer.echo(json.dumps(metrics, indent=2))
@@ -44,17 +55,21 @@ def eval_model(
         typer.echo("  Evaluation Results")
         typer.echo(f"{'─' * 40}")
         for k, v in metrics.items():
-            typer.echo(f"  {k:20s}: {v:.6f}")
+            typer.echo(f"  {k:20s}: {v}")
         typer.echo(f"{'─' * 40}")
 
 
-def _build_eval_loader(pdbs: Path, data_csv: Path | None, max_seq_len: int, batch_size: int):
+def _build_eval_loader(
+    pdbs: Path, data_csv: Path | None, max_seq_len: int, batch_size: int, featurizer=None
+):
     from torch.utils.data import DataLoader
 
-    if data_csv and data_csv.exists():
+    if data_csv is not None:
         from molfun.data import AffinityDataset
 
-        dataset = AffinityDataset.from_csv(str(data_csv), str(pdbs))
+        dataset = AffinityDataset.from_csv(
+            str(data_csv), str(pdbs), fmt="auto", max_seq_len=max_seq_len, featurizer=featurizer
+        )
         return DataLoader(
             dataset, batch_size=batch_size, shuffle=False, collate_fn=AffinityDataset.collate_fn
         )
@@ -64,59 +79,11 @@ def _build_eval_loader(pdbs: Path, data_csv: Path | None, max_seq_len: int, batc
         pdb_paths = sorted(pdbs.glob("*.pdb")) + sorted(pdbs.glob("*.cif"))
         if not pdb_paths:
             raise typer.BadParameter(f"No PDB/CIF files found in {pdbs}")
-        dataset = StructureDataset(pdb_paths=pdb_paths, max_seq_len=max_seq_len)
+        dataset = StructureDataset(
+            pdb_paths=pdb_paths, max_seq_len=max_seq_len, featurizer=featurizer
+        )
         return DataLoader(
             dataset, batch_size=batch_size, shuffle=False, collate_fn=collate_structure_batch
         )
     else:
         raise typer.BadParameter(f"Provide --data CSV or PDB directory. Path not found: {pdbs}")
-
-
-def _evaluate(model, loader) -> dict:
-    import torch
-
-    from molfun.helpers.training import to_device, unpack_batch
-
-    model.adapter.eval()
-    if model.head is not None:
-        model.head.eval()
-
-    all_preds = []
-    all_targets = []
-
-    with torch.no_grad():
-        for batch_data in loader:
-            batch, targets, mask = unpack_batch(batch_data)
-            batch = to_device(batch, model.device)
-            if targets is not None:
-                targets = targets.to(model.device)
-            result = model.forward(batch, mask=mask)
-            if "preds" in result and targets is not None:
-                all_preds.append(result["preds"].detach().cpu())
-                all_targets.append(targets.detach().cpu())
-
-    if not all_preds:
-        return {"note": "No predictions produced (model may not have a prediction head)"}
-
-    preds = torch.cat(all_preds).squeeze()
-    targets = torch.cat(all_targets).squeeze()
-
-    metrics = {
-        "mae": (preds - targets).abs().mean().item(),
-        "rmse": ((preds - targets) ** 2).mean().sqrt().item(),
-        "n_samples": preds.numel(),
-    }
-
-    if preds.numel() > 2:
-        vp = preds - preds.mean()
-        vt = targets - targets.mean()
-        denom = vp.norm() * vt.norm()
-        if denom > 1e-8:
-            metrics["pearson"] = (vp * vt).sum().item() / denom.item()
-
-    metrics["mean_pred"] = preds.mean().item()
-    metrics["std_pred"] = preds.std().item() if preds.numel() > 1 else 0.0
-    metrics["mean_target"] = targets.mean().item()
-    metrics["std_target"] = targets.std().item() if targets.numel() > 1 else 0.0
-
-    return {k: round(v, 6) if isinstance(v, float) else v for k, v in metrics.items()}

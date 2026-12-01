@@ -139,6 +139,10 @@ class MolfunStructureModel:
         self._strategy: FinetuneStrategy | None = None
 
         self._config = config
+        self._head_name = head
+        self._head_config = dict(head_config or {})
+        self.target_unit = None
+        self._head_trained = False
 
         self.head: nn.Module | None = None
         if head:
@@ -377,7 +381,10 @@ class MolfunStructureModel:
                 batch[k] = v.unsqueeze(-1)
 
         device = torch.device(self.device)
-        batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+        batch = {
+            k: v.unsqueeze(0).to(device) if isinstance(v, torch.Tensor) else v
+            for k, v in batch.items()
+        }
 
         return batch
 
@@ -464,17 +471,32 @@ class MolfunStructureModel:
     # ------------------------------------------------------------------
 
     def save(self, path: str) -> None:
-        """Save PEFT adapters + head weights; without PEFT, also the trainable
-        trunk parameters (``trunk.pt``) so full and partial fine-tunes survive."""
+        """Save OpenFold/custom snapshots or compact updates to a pretrained backbone."""
+        from tempfile import NamedTemporaryFile
+
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
-
-        meta = {"name": self.name}
+        head_config = dict(self._head_config)
+        if "loss_config" in head_config and hasattr(head_config["loss_config"], "to_dict"):
+            head_config["loss_config"] = head_config["loss_config"].to_dict()
+        config = self._config.to_dict() if hasattr(self._config, "to_dict") else None
+        portable = self.name in {"openfold", "custom"}
+        meta = {
+            "name": self.name,
+            "config": config,
+            "portable": portable,
+            "builder": getattr(self.adapter, "_config", None) if self.name == "custom" else None,
+            "head": self._head_name,
+            "head_config": head_config,
+            "target_unit": self.target_unit,
+            "head_trained": self._head_trained,
+        }
         if self._strategy is not None:
             meta["strategy"] = self._strategy.describe()
-        torch.save(meta, path / "meta.pt")
-
         if self._peft is not None:
+            meta["peft"] = dict(
+                method=self._peft.method, config=self._peft.config, use_hf=self._peft.use_hf
+            )
             self._peft.save(str(path / "peft_adapter"))
             (path / "peft_config.json").write_text(
                 json.dumps(
@@ -485,39 +507,147 @@ class MolfunStructureModel:
                     }
                 )
             )
-        else:
+        elif not portable:
             trunk = {
                 name: p.detach().cpu()
                 for name, p in self.adapter.named_parameters()
                 if p.requires_grad
             }
+            meta["has_trunk"] = bool(trunk)
             if trunk:
                 torch.save(trunk, path / "trunk.pt")
         if self.head is not None:
             torch.save(self.head.state_dict(), path / "head.pt")
+        torch.save(meta, path / "meta.pt")
+        if not portable:
+            (path / "model.pt").unlink(missing_ok=True)
+            return
+        merged = self._peft is not None and any(
+            getattr(m, "_merged", False) or getattr(m, "merged", False)
+            for m in self.adapter.modules()
+        )
+        with NamedTemporaryFile(dir=path, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            if merged:
+                self.unmerge()
+            torch.save(
+                {
+                    "meta": meta,
+                    "adapter": self.adapter.state_dict(),
+                    "head": self.head.state_dict() if self.head is not None else None,
+                },
+                tmp_path,
+            )
+            tmp_path.replace(path / "model.pt")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+            if merged:
+                self.merge()
+
+    @classmethod
+    def from_checkpoint(cls, path: str, device: str = "cpu") -> MolfunStructureModel:
+        """Reconstruct an OpenFold or ModelBuilder model without downloading base weights."""
+        model_file = Path(path) / "model.pt"
+        if not model_file.is_file():
+            raise ValueError(
+                "This checkpoint lacks model.pt. For legacy checkpoints construct the original model and call model.load(path)."
+            )
+        snapshot = torch.load(model_file, map_location="cpu", weights_only=True)
+        meta = snapshot["meta"]
+        head_config = dict(meta["head_config"])
+        if meta["name"] == "openfold" and meta["config"] is not None:
+            from ml_collections import ConfigDict
+
+            if "loss_config" in head_config:
+                head_config["loss_config"] = ConfigDict(head_config["loss_config"])
+            model = cls(
+                "openfold",
+                config=ConfigDict(meta["config"]),
+                device=device,
+                head=meta["head"],
+                head_config=head_config,
+            )
+        elif meta["name"] == "custom" and meta["builder"]:
+            from molfun.modules.builder import ModelBuilder
+
+            parts = {k: dict(v) for k, v in meta["builder"].items()}
+            kwargs = {}
+            for key, part in parts.items():
+                kwargs[key] = part.pop("name")
+                if key == "block":
+                    kwargs["n_blocks"] = part.pop("n_blocks")
+                kwargs[key + "_config"] = part
+            model = cls.from_custom(
+                ModelBuilder(**kwargs).build(),
+                device=device,
+                head=meta["head"],
+                head_config=head_config,
+            )
+        else:
+            raise ValueError(
+                "This adapter requires its original constructor. Build the model and call model.load(path)."
+            )
+        model._restore_snapshot(snapshot)
+        model.adapter.eval()
+        if model.head is not None:
+            model.head.eval()
+        return model
+
+    def _restore_snapshot(self, snapshot: dict) -> None:
+        meta = snapshot["meta"]
+        if meta["head"] != self._head_name or meta["name"] != self.name:
+            raise ValueError("Checkpoint backend or head does not match the model")
+        spec = meta.get("peft")
+        if spec and self._peft is None:
+            peft = MolfunPEFT(**spec)
+            if spec["use_hf"] and not peft.use_hf:
+                raise ImportError("Install peft to restore this Hugging Face PEFT checkpoint")
+            peft.apply(self.adapter.peft_target_module)
+            self._peft = peft
+        if self._peft is not None:
+            if not spec or (self._peft.config, self._peft.method, self._peft.use_hf) != (
+                spec["config"],
+                spec["method"],
+                spec["use_hf"],
+            ):
+                raise ValueError("Checkpoint PEFT configuration does not match the model")
+            self.unmerge()
+        self.adapter.load_state_dict(snapshot["adapter"])
+        if self.head is not None:
+            self.head.load_state_dict(snapshot["head"])
+        self.target_unit = meta.get("target_unit")
+        self._head_trained = meta.get("head_trained", False)
 
     def load(self, path: str) -> None:
-        """Load PEFT adapters, trunk parameters and head weights saved by ``save()``.
-
-        A PEFT checkpoint loads into a fresh model too: the adapter is rebuilt
-        from ``peft_config.json`` before its weights are loaded.
-
-        Raises:
-            RuntimeError: If ``trunk.pt`` holds parameters this adapter does not
-                have, or with different shapes (lists them); or if a PEFT
-                checkpoint has no ``peft_config.json`` and no PEFT is set up.
-        """
+        """Restore a full snapshot or apply compact updates to the matching base model."""
         path = Path(path)
-        if (path / "peft_adapter").exists():
+        if (path / "model.pt").exists():
+            self._restore_snapshot(
+                torch.load(path / "model.pt", map_location="cpu", weights_only=True)
+            )
+            return
+        meta = (
+            torch.load(path / "meta.pt", map_location="cpu", weights_only=True)
+            if (path / "meta.pt").is_file()
+            else {}
+        )
+        compact = meta.get("portable") is False
+        has_peft = "peft" in meta if compact else (path / "peft_adapter").exists()
+        if has_peft:
             if self._peft is None:
                 self._peft = self._peft_from_checkpoint(path)
             self._peft.load(str(path / "peft_adapter"))
-        if (path / "trunk.pt").exists():
+        has_trunk = meta.get("has_trunk", False) if compact else (path / "trunk.pt").exists()
+        if has_trunk:
             self._load_trunk(torch.load(path / "trunk.pt", map_location="cpu", weights_only=True))
         if self.head is not None and (path / "head.pt").exists():
             self.head.load_state_dict(
                 torch.load(path / "head.pt", map_location=self.device, weights_only=True)
             )
+
+        self._head_trained = meta.get("head_trained", False)
+        self.target_unit = meta.get("target_unit")
 
     def _peft_from_checkpoint(self, path: Path) -> MolfunPEFT:
         config_path = path / "peft_config.json"
@@ -607,6 +737,10 @@ class MolfunStructureModel:
         instance._peft = None
         instance._strategy = None
         instance._config = None
+        instance._head_name = head
+        instance._head_config = dict(head_config or {})
+        instance.target_unit = None
+        instance._head_trained = False
         instance.head = None
         if head:
             instance.head = instance._build_head(head, head_config or {})
@@ -790,6 +924,18 @@ class MolfunStructureModel:
             if not ckpt_dir.exists():
                 ckpt_dir = Path(local_dir)
 
+            if (ckpt_dir / "model.pt").is_file():
+                instance = cls.from_checkpoint(str(ckpt_dir), device=device)
+                new_head = head or instance._head_name
+                config = dict(instance._head_config) if new_head == instance._head_name else {}
+                config.update(head_config or {})
+                if new_head != instance._head_name or config != instance._head_config:
+                    instance.head = instance._build_head(new_head, config).eval()
+                    instance._head_name, instance._head_config = new_head, config
+                    instance._head_trained = False
+                    instance.target_unit = None
+                return instance
+
             meta_path = ckpt_dir / "meta.pt"
             if meta_path.exists():
                 meta = torch.load(meta_path, map_location=device, weights_only=True)
@@ -803,7 +949,7 @@ class MolfunStructureModel:
                     "Use from_custom() with a ModelBuilder config instead."
                 )
 
-            instance = cls(
+            instance = cls.from_pretrained(
                 name=name,
                 device=device,
                 head=head,

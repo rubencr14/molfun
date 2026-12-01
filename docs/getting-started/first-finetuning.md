@@ -263,7 +263,7 @@ for epoch_metrics in metrics:
 model.save("my_finetuned_model")
 
 # Later, load it back
-model = MolfunStructureModel.load("my_finetuned_model")
+model = MolfunStructureModel.from_checkpoint("my_finetuned_model")
 ```
 
 ### Merge LoRA Weights

@@ -282,3 +282,62 @@ def _to_device(data, device: str):
     if isinstance(data, (list, tuple)):
         return type(data)(_to_device(v, device) for v in data)
     return data
+
+
+def evaluate_finetuned_model(model, loader) -> dict:
+    """Evaluate scalar property predictions or the OpenFold structure loss."""
+
+    from molfun.helpers.training import to_device, unpack_batch
+
+    model.adapter.eval()
+    if model.head is not None:
+        model.head.eval()
+
+    structure_loss = 0.0
+    n_structures = 0
+    all_preds = []
+    all_targets = []
+
+    with torch.no_grad():
+        for batch_data in loader:
+            batch, targets, mask = unpack_batch(batch_data)
+            batch = to_device(batch, model.device)
+            if targets is not None:
+                targets = targets.to(model.device)
+            result = model.forward(batch, mask=to_device(mask, model.device))
+            if getattr(model, "_head_name", None) == "structure":
+                n = batch["aatype"].shape[0]
+                structure_loss += result["preds"].item() * n
+                n_structures += n
+                continue
+            if "preds" in result and targets is not None:
+                all_preds.append(result["preds"].detach().cpu())
+                all_targets.append(targets.detach().cpu())
+
+    if n_structures:
+        return {"structure_loss": structure_loss / n_structures, "n_samples": n_structures}
+    if not all_preds:
+        return {"note": "No predictions produced (model may not have a prediction head)"}
+
+    preds = torch.cat(all_preds).squeeze()
+    targets = torch.cat(all_targets).squeeze()
+
+    metrics = {
+        "mae": (preds - targets).abs().mean().item(),
+        "rmse": ((preds - targets) ** 2).mean().sqrt().item(),
+        "n_samples": preds.numel(),
+    }
+
+    if preds.numel() > 2:
+        vp = preds - preds.mean()
+        vt = targets - targets.mean()
+        denom = vp.norm() * vt.norm()
+        if denom > 1e-8:
+            metrics["pearson"] = (vp * vt).sum().item() / denom.item()
+
+    metrics["mean_pred"] = preds.mean().item()
+    metrics["std_pred"] = preds.std().item() if preds.numel() > 1 else 0.0
+    metrics["mean_target"] = targets.mean().item()
+    metrics["std_target"] = targets.std().item() if targets.numel() > 1 else 0.0
+
+    return {k: round(v, 6) if isinstance(v, float) else v for k, v in metrics.items()}

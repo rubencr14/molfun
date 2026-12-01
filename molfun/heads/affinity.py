@@ -76,6 +76,8 @@ class AffinityHead(nn.Module):
 
     def _pool(self, single: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """Pool over residue dimension: [B, L, D] → [B, D]."""
+        if mask is not None:
+            mask = mask.to(device=single.device)
         if self.pool == "attention" and self.attn_weight is not None:
             # Attention-weighted pooling
             scores = self.attn_weight(single).squeeze(-1)  # [B, L]

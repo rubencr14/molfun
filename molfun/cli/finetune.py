@@ -93,6 +93,7 @@ def structure(
         float, typer.Option(help="Fraction of PDBs held out for validation.")
     ] = 0.2,
     seed: Annotated[int, typer.Option()] = 42,
+    device: Annotated[str, typer.Option(help="Training device.")] = "cuda",
     weights: Annotated[Path, typer.Option(help="Pre-trained OpenFold weights.")] = _DEFAULT_WEIGHTS,
     output: Annotated[Path, typer.Option(help="Directory for checkpoint and history.")] = Path(
         "runs/structure/checkpoint"
@@ -153,7 +154,7 @@ def structure(
         "openfold",
         config=config,
         weights=str(weights),
-        device="cuda",
+        device=device,
         head="structure",
         head_config={"loss_config": config.loss},
     )
@@ -161,11 +162,12 @@ def structure(
     print(f"Params    : {info['total']:,} total | {info['trainable']:,} trainable")
 
     strat = _build_strategy(strategy, lr, rank, unfreeze, warmup, loss_fn="openfold")
-    strat.fit(model, train_loader, val_loader, epochs=epochs, verbose=True)
+    history = strat.fit(model, train_loader, val_loader, epochs=epochs, verbose=True)
 
     output.mkdir(parents=True, exist_ok=True)
+    strat.apply_ema(model)
     model.save(str(output))
-    torch.save(strat, output / "history.pt")
+    torch.save(history, output / "history.pt")
     print(f"Checkpoint: {output}")
 
 
@@ -184,9 +186,14 @@ def affinity(
     rank: Annotated[int, typer.Option(help="LoRA rank (lora only).")] = 8,
     unfreeze: Annotated[int, typer.Option(help="Evoformer blocks to unfreeze (partial only).")] = 4,
     warmup: Annotated[int, typer.Option()] = 100,
+    target_unit: Annotated[
+        str | None, typer.Option(help="Unit of the CSV affinity labels (e.g. pKd or kcal/mol).")
+    ] = None,
+    max_seq_len: Annotated[int, typer.Option(min=1, help="Maximum residues per structure.")] = 256,
     loss: Annotated[str, typer.Option(help="Loss function: mse | mae | huber | pearson.")] = "mse",
     val_frac: Annotated[float, typer.Option()] = 0.1,
     seed: Annotated[int, typer.Option()] = 42,
+    device: Annotated[str, typer.Option(help="Training device.")] = "cuda",
     weights: Annotated[Path, typer.Option(help="Pre-trained OpenFold weights.")] = _DEFAULT_WEIGHTS,
     output: Annotated[Path, typer.Option(help="Directory for checkpoint and history.")] = Path(
         "runs/affinity/checkpoint"
@@ -205,21 +212,34 @@ def affinity(
     torch.manual_seed(seed)
     config = model_config("model_1_ptm")
 
+    model = MolfunStructureModel(
+        "openfold",
+        config=config,
+        weights=str(weights),
+        device=device,
+        head="affinity",
+        head_config={"single_dim": 384, "hidden_dim": 128},
+    )
+    model.target_unit = None if demo else target_unit
     if demo:
-        from tests.models.test_openfold_real import DummyOpenFoldDataset, _collate
-
-        n = 8
-        train_loader = DataLoader(
-            DummyOpenFoldDataset(n - 2, seq_len=32, n_msa=4), batch_size=1, collate_fn=_collate
-        )
-        val_loader = DataLoader(
-            DummyOpenFoldDataset(2, seq_len=32, n_msa=4), batch_size=1, collate_fn=_collate
-        )
+        alphabet = "ARNDCQEGHILKMFPSTWYV"
+        samples = []
+        for _ in range(8):
+            seq = "".join(alphabet[i] for i in torch.randint(20, (32,)).tolist())
+            samples.append((model._featurize_sequence(seq), torch.randn(1, 1)))
+        train_loader = DataLoader(samples[:6], batch_size=None)
+        val_loader = DataLoader(samples[6:], batch_size=None)
         print("Demo mode : 6 train / 2 val (synthetic)")
     else:
+        from molfun.backends.openfold import OpenFoldFeaturizer
         from molfun.data import AffinityDataset, DataSplitter
 
-        dataset = AffinityDataset.from_csv(str(data), str(pdbs))
+        dataset = AffinityDataset.from_csv(
+            str(data),
+            str(pdbs),
+            fmt="auto",
+            featurizer=OpenFoldFeaturizer(config, max_seq_len=max_seq_len),
+        )
         train_ds, val_ds, _ = DataSplitter.random(
             dataset, val_frac=val_frac, test_frac=0.1, seed=seed
         )
@@ -231,14 +251,6 @@ def affinity(
         )
         print(f"Dataset   : {len(train_ds)} train | {len(val_ds)} val")
 
-    model = MolfunStructureModel(
-        "openfold",
-        config=config,
-        weights=str(weights),
-        device="cuda",
-        head="affinity",
-        head_config={"single_dim": 384, "hidden_dim": 128},
-    )
     info = model.summary()["adapter"]
     print(f"Params    : {info['total']:,} total | {info['trainable']:,} trainable")
 
@@ -246,6 +258,7 @@ def affinity(
     history = strat.fit(model, train_loader, val_loader, epochs=epochs, verbose=True)
 
     output.mkdir(parents=True, exist_ok=True)
+    strat.apply_ema(model)
     model.save(str(output))
     torch.save(history, output / "history.pt")
     print(f"Checkpoint: {output}")

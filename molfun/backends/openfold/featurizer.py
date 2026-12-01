@@ -143,7 +143,7 @@ class OpenFoldFeaturizer:
         try:
             from Bio.PDB import MMCIFParser, PDBParser
 
-            if path.suffix.lower() == ".cif":
+            if path.suffix.lower() in {".cif", ".mmcif"}:
                 parser = MMCIFParser(QUIET=True)
             else:
                 parser = PDBParser(QUIET=True)

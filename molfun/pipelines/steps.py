@@ -35,6 +35,7 @@ def fetch_step(state: StateDict) -> StateDict:
 
     Config keys:
         collection (str):    Named collection (e.g. "kinases_human").
+        pdb_ids (list[str]): Explicit IDs for a fixed subset, overriding collection search.
         pfam_id (str):       Pfam accession.
         ec_number (str):     EC number.
         go_id (str):         GO term.
@@ -72,7 +73,9 @@ def fetch_step(state: StateDict) -> StateDict:
     )
 
     collection = state.get("collection")
-    if collection:
+    if state.get("pdb_ids"):
+        paths = fetcher.fetch(state["pdb_ids"])
+    elif collection:
         from molfun.data.collections import fetch_collection
 
         paths = fetch_collection(
@@ -126,35 +129,45 @@ def split_step(state: StateDict) -> StateDict:
     Produces:
         state["train_paths"], state["val_paths"], state["test_paths"]
     """
-    pdb_paths = state["pdb_paths"]
-    val_frac = state.get("val_frac", 0.1)
-    test_frac = state.get("test_frac", 0.1)
-    seed = state.get("seed", 42)
+    from molfun.data.datasets.structure import StructureDataset
+    from molfun.data.splits import DataSplitter
 
-    import random
-
-    rng = random.Random(seed)
-    paths = list(pdb_paths)
-    rng.shuffle(paths)
-
-    n = len(paths)
-    n_test = max(1, int(n * test_frac))
-    n_val = max(1, int(n * val_frac))
-    n_train = n - n_val - n_test
-
-    train_paths = paths[:n_train]
-    val_paths = paths[n_train : n_train + n_val]
-    test_paths = paths[n_train + n_val :]
-
-    return {
-        **state,
-        "train_paths": train_paths,
-        "val_paths": val_paths,
-        "test_paths": test_paths,
-        "n_train": len(train_paths),
-        "n_val": len(val_paths),
-        "n_test": len(test_paths),
-    }
+    paths = state["pdb_paths"]
+    method = state.get("split_method", "random")
+    fractions = dict(
+        val_frac=state.get("val_frac", 0.1),
+        test_frac=state.get("test_frac", 0.1),
+        seed=state.get("seed", 42),
+    )
+    if method == "random":
+        partitions = DataSplitter.random(paths, **fractions)
+    elif method == "by_family":
+        partitions = DataSplitter.by_family(
+            paths,
+            state["families"],
+            val_families=state.get("val_families"),
+            test_families=state.get("test_families"),
+            **fractions,
+        )
+    elif method == "temporal":
+        partitions = DataSplitter.temporal(
+            paths, state["years"], state.get("val_cutoff", 2019), state.get("test_cutoff", 2020)
+        )
+    elif method == "by_sequence_identity":
+        partitions = DataSplitter.by_sequence_identity(
+            StructureDataset(paths),
+            **fractions,
+            threshold=state.get("threshold", 0.3),
+            mmseqs_path=state.get("mmseqs_path", "mmseqs"),
+            allow_random_fallback=state.get("allow_random_fallback", False),
+        )
+    else:
+        raise ValueError(f"Unknown split_method: {method}")
+    result = {**state, "split_method": method}
+    for name, subset in zip(("train", "val", "test"), partitions):
+        result[f"{name}_paths"] = [str(paths[i]) for i in subset.indices]
+        result[f"n_{name}"] = len(subset)
+    return result
 
 
 # ------------------------------------------------------------------
@@ -187,41 +200,33 @@ def build_dataset_step(state: StateDict) -> StateDict:
     train_paths = [Path(p) for p in state["train_paths"]]
     val_paths = [Path(p) for p in state["val_paths"]]
 
-    train_ds = StructureDataset(pdb_paths=train_paths, max_seq_len=max_seq_len)
-    val_ds = StructureDataset(pdb_paths=val_paths, max_seq_len=max_seq_len)
+    featurizer = None
+    if state.get("model_name", "openfold") == "openfold":
+        from molfun.backends.openfold import OpenFoldFeaturizer
+        from molfun.hub.registry import get_config
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        collate_fn=collate_structure_batch,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=collate_structure_batch,
-    )
-
-    result = {
-        **state,
-        "train_loader": train_loader,
-        "val_loader": val_loader,
-    }
-
-    test_paths = state.get("test_paths")
-    if test_paths:
-        test_ds = StructureDataset(
-            pdb_paths=[Path(p) for p in test_paths],
-            max_seq_len=max_seq_len,
+        config = (
+            state["model"]._config if state.get("model") is not None else get_config("openfold")
         )
-        result["test_loader"] = DataLoader(
-            test_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            collate_fn=collate_structure_batch,
-        )
-
+        featurizer = OpenFoldFeaturizer(config, max_seq_len=max_seq_len)
+    if not train_paths:
+        raise ValueError("No training structures in this split")
+    result = dict(state)
+    for name, paths in (
+        ("train", train_paths),
+        ("val", val_paths),
+        ("test", state.get("test_paths", [])),
+    ):
+        if paths:
+            dataset = StructureDataset(
+                pdb_paths=paths, max_seq_len=max_seq_len, featurizer=featurizer
+            )
+            result[f"{name}_loader"] = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                shuffle=name == "train",
+                collate_fn=collate_structure_batch,
+            )
     return result
 
 
@@ -255,7 +260,7 @@ def train_step(state: StateDict) -> StateDict:
     """
     strategy_name = state.get("strategy", "lora")
     epochs = state.get("epochs", 10)
-    lr = state.get("lr", 2e-4)
+    lr = float(state.get("lr", 2e-4))
     rank = state.get("rank", 8)
     unfreeze = state.get("unfreeze", 4)
     warmup = state.get("warmup", 50)
@@ -266,19 +271,24 @@ def train_step(state: StateDict) -> StateDict:
     if model is None:
         from molfun.models.structure import MolfunStructureModel
 
-        weights = state.get(
-            "weights", str(Path.home() / ".molfun" / "weights" / "finetuning_ptm_2.pt")
-        )
         model_name = state.get("model_name", "openfold")
         head = state.get("head", "structure")
+        head_config = state.get("head_config")
+        if state.get("weights"):
+            from molfun.hub.registry import get_config
 
-        model = MolfunStructureModel(
-            model_name,
-            weights=weights,
-            device=device,
-            head=head,
-        )
-
+            model = MolfunStructureModel(
+                model_name,
+                config=get_config(model_name),
+                weights=state["weights"],
+                device=device,
+                head=head,
+                head_config=head_config,
+            )
+        else:
+            model = MolfunStructureModel.from_pretrained(
+                model_name, device=device, head=head, head_config=head_config
+            )
     strategy = _build_strategy(strategy_name, lr, rank, unfreeze, warmup, loss_fn)
     history = strategy.fit(
         model,
@@ -288,6 +298,7 @@ def train_step(state: StateDict) -> StateDict:
         verbose=True,
     )
 
+    strategy.apply_ema(model)
     return {**state, "model": model, "training_history": history}
 
 
@@ -356,52 +367,12 @@ def eval_step(state: StateDict) -> StateDict:
     Produces:
         state["eval_metrics"]
     """
-    import torch
+    from molfun.benchmarks.evaluator import evaluate_finetuned_model
 
-    from molfun.helpers.training import to_device, unpack_batch
-
-    model = state["model"]
     loader = state.get("test_loader", state.get("val_loader"))
     if loader is None:
         raise ValueError("eval_step requires 'test_loader' or 'val_loader' in state")
-
-    model.adapter.eval()
-    if model.head is not None:
-        model.head.eval()
-
-    all_preds, all_targets = [], []
-
-    with torch.no_grad():
-        for batch_data in loader:
-            batch, targets, mask = unpack_batch(batch_data)
-            batch = to_device(batch, model.device)
-            if targets is not None:
-                targets = targets.to(model.device)
-            result = model.forward(batch, mask=mask)
-            if "preds" in result and targets is not None:
-                all_preds.append(result["preds"].detach().cpu())
-                all_targets.append(targets.detach().cpu())
-
-    if not all_preds:
-        return {**state, "eval_metrics": {"note": "No predictions (no prediction head)"}}
-
-    preds = torch.cat(all_preds).squeeze()
-    targets = torch.cat(all_targets).squeeze()
-
-    metrics: dict[str, Any] = {
-        "mae": (preds - targets).abs().mean().item(),
-        "rmse": ((preds - targets) ** 2).mean().sqrt().item(),
-        "n_samples": preds.numel(),
-    }
-
-    if preds.numel() > 2:
-        vp = preds - preds.mean()
-        vt = targets - targets.mean()
-        denom = vp.norm() * vt.norm()
-        if denom > 1e-8:
-            metrics["pearson"] = (vp * vt).sum().item() / denom.item()
-
-    return {**state, "eval_metrics": metrics}
+    return {**state, "eval_metrics": evaluate_finetuned_model(state["model"], loader)}
 
 
 # ------------------------------------------------------------------
@@ -532,6 +503,10 @@ def load_dataset_step(state: StateDict) -> StateDict:
             sep=state.get("sep"),
             pdb_dir=state.get("pdb_dir"),
             pdb_fmt=state.get("pdb_fmt", "cif"),
+            categorical=state.get("categorical", False),
+            structure_path_col=state.get("structure_path_col", "structure_path"),
+            input_kind=state.get("input_kind"),
+            required_columns=state.get("required_columns", ()),
         )
     elif source == "inline":
         ds = PropertyDataset.from_inline(
@@ -554,6 +529,11 @@ def load_dataset_step(state: StateDict) -> StateDict:
     else:
         raise ValueError(f"Unknown source '{source}'. Available: 'csv', 'inline', 'fetch_csv'")
 
+    if "holdout_check" in state:
+        fraction, seed = state["holdout_check"]
+        train, _ = ds.split_indices(fraction, seed)
+        if state.get("categorical") and len(set(ds.targets[train])) < 2:
+            raise ValueError("The training split contains fewer than two classes")
     out = {**state, "dataset": ds}
     out.update(ds.to_dict())
     return out
@@ -647,46 +627,30 @@ def split_sklearn_step(state: StateDict) -> StateDict:
         state["sequences_train"], state["sequences_test"] (if sequences present)
     """
     import numpy as np
-    from sklearn.model_selection import train_test_split
 
-    X = state["X"]
+    from molfun.data.datasets.property import PropertyDataset
+
     y = np.asarray(state["y"])
-    val_frac = state.get("val_frac", 0.2)
-    seed = state.get("seed", 42)
-
-    sequences = state.get("sequences")
-
-    if sequences is not None:
-        X_tr, X_te, y_tr, y_te, seq_tr, seq_te = train_test_split(
-            X,
-            y,
-            sequences,
-            test_size=val_frac,
-            random_state=seed,
-        )
-        return {
-            **state,
-            "X_train": X_tr,
-            "X_test": X_te,
-            "y_train": y_tr,
-            "y_test": y_te,
-            "sequences_train": seq_tr,
-            "sequences_test": seq_te,
-        }
-    else:
-        X_tr, X_te, y_tr, y_te = train_test_split(
-            X,
-            y,
-            test_size=val_frac,
-            random_state=seed,
-        )
-        return {
-            **state,
-            "X_train": X_tr,
-            "X_test": X_te,
-            "y_train": y_tr,
-            "y_test": y_te,
-        }
+    dataset = PropertyDataset(
+        targets=y,
+        sequences=state.get("sequences", []),
+        pdb_ids=state.get("pdb_ids", []),
+        pdb_paths=state.get("pdb_paths", []),
+    )
+    train, test = dataset.split_indices(state.get("val_frac", 0.2), state.get("seed", 42))
+    result = dict(state)
+    for name, indices in (("train", train), ("test", test)):
+        result[f"indices_{name}"] = indices.tolist()
+        result[f"y_{name}"] = y[indices]
+        for key in ("X", "embeddings"):
+            if key in state:
+                if len(state[key]) != len(y):
+                    raise ValueError(f"{key} and targets must contain the same number of samples")
+                result[f"{key}_{name}"] = np.asarray(state[key])[indices]
+        for key in ("sequences", "pdb_paths", "pdb_ids"):
+            if key in state:
+                result[f"{key}_{name}"] = [state[key][i] for i in indices]
+    return result
 
 
 # ------------------------------------------------------------------
@@ -877,6 +841,7 @@ def extract_embeddings_step(state: StateDict) -> StateDict:
         pooling=state.get("pooling", "mean"),
         device=state.get("device", "cpu"),
         batch_size=state.get("batch_size", 4),
+        max_seq_len=state.get("max_seq_len", 256),
     )
 
     return {**state, "embeddings": embeddings}
@@ -929,6 +894,9 @@ def train_head_step(state: StateDict) -> StateDict:
         head_type=head_type,
         task=task,
         hidden_dims=head_params.pop("hidden_dims", [256, 128]),
+        layer=state.get("layer", "last"),
+        pooling=state.get("pooling", "mean"),
+        max_seq_len=state.get("max_seq_len", 256),
         device=device,
         **head_params,
     )
@@ -965,15 +933,16 @@ def eval_head_step(state: StateDict) -> StateDict:
     pdb_paths = state.get("pdb_paths_test")
 
     preds = model.predict(pdb_paths=pdb_paths, embeddings=embeddings)
-    preds = np.asarray(preds, dtype=np.float64)
+    preds = np.asarray(preds)
 
     if model.task == "regression":
         mae = float(np.abs(preds - y_test).mean())
         rmse = float(np.sqrt(((preds - y_test) ** 2).mean()))
         ss_res = np.sum((y_test - preds) ** 2)
         ss_tot = np.sum((y_test - y_test.mean()) ** 2)
-        r2 = float(1 - ss_res / max(ss_tot, 1e-8))
-        metrics = {"mae": mae, "rmse": rmse, "r2": r2, "n_samples": len(y_test)}
+        metrics = {"mae": mae, "rmse": rmse, "n_samples": len(y_test)}
+        if ss_tot > 0:
+            metrics["r2"] = float(1 - ss_res / ss_tot)
     else:
         accuracy = float((preds == y_test).mean())
         metrics = {"accuracy": accuracy, "n_samples": len(y_test)}

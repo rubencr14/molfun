@@ -123,3 +123,13 @@ class TestModelBuilder:
             structure_module_config={"d_single": 64, "d_pair": 32, "n_layers": 2},
         ).build()
         assert model.peft_target_module is model.blocks
+
+
+def test_readme_dimensions_propagate_to_structure_module():
+    model = ModelBuilder(embedder="input", block="pairformer", n_blocks=1,
+                         block_config={"d_single": 256, "d_pair": 128, "attention_cls": "flash"},
+                         structure_module="ipa").build().eval()
+    with torch.no_grad():
+        output = model({"aatype": torch.zeros(1, 4, dtype=torch.long),
+                        "residue_index": torch.arange(4).unsqueeze(0)})
+    assert output.structure_coords.shape[:2] == (1, 4)

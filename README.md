@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](#installation)
 [![CUDA](https://img.shields.io/badge/CUDA-12%2B-green.svg)](#requirements)
 
-**Molfun** is an open-source framework for **fine-tuning protein ML models** with a **modular, plug-and-play architecture** for research and experimentation. It provides a unified interface to adapt pre-trained structure prediction models (OpenFold/AlphaFold2, and in the future ESMFold, Protenix, docking models, etc.) to specific tasks like binding affinity prediction, while making it easy to swap, combine, and extend every internal component — attention mechanisms, trunk blocks, structure modules, and embedders.
+**Molfun** is an open-source framework for **fine-tuning protein ML models** with a **modular, plug-and-play architecture** for research and experimentation. It provides a unified interface to adapt pre-trained structure prediction models (OpenFold/AlphaFold2, SimpleFold, and in the future ESMFold, Protenix, docking models, etc.) to specific tasks like binding affinity prediction, while making it easy to swap, combine, and extend every internal component — attention mechanisms, trunk blocks, structure modules, and embedders.
 
 ---
 
@@ -60,7 +60,7 @@ The fine-tuning framework is the heart of Molfun. It is designed around **strate
 
 Every strategy includes **warmup scheduling**, **cosine/linear LR decay**, **EMA** (exponential moving average for stable inference on small datasets), **gradient accumulation** (to simulate large batches on a single GPU), **gradient clipping**, **mixed precision**, and **early stopping**.
 
-The model wrapper (`MolfunStructureModel`) is backend-agnostic. Today it supports OpenFold; adding ESMFold, Protenix, or any new model means implementing a single adapter class.
+The model wrapper (`MolfunStructureModel`) is backend-agnostic. It supports OpenFold and SimpleFold. Additional backends can implement the adapter interface.
 
 ### 2. Modular Architecture
 
@@ -163,6 +163,7 @@ The `molfun.analysis` module provides a GPU-accelerated interface for molecular 
 | Model | Status | Adapter |
 |-------|--------|---------|
 | **OpenFold** (AlphaFold2) | Fully supported | `OpenFoldAdapter` |
+| **SimpleFold-100M** | Generative full-trunk and LoRA fine-tuning, sequence sampling | `SimpleFoldAdapter` |
 | ESMFold | Planned | — |
 | Protenix | Planned | — |
 | DiffDock / ML Docking | Planned | — |
@@ -243,6 +244,61 @@ Losses    : huber, mae, mse, openfold, pearson
 Heads     : affinity, structure
 Strategies: lora, partial, full, head_only
 ```
+
+### YAML recipes
+
+Run a recipe with `molfun run recipes/<name>.yaml`. Add `--dry-run` to inspect its steps.
+Paths to CSVs, structures and outputs are relative to the working directory.
+
+| Recipe | Inputs | Task |
+|--------|--------|------|
+| `affinity_rf.yaml` | `data/affinity_labels.csv` with `sequence,kd_nm` | Random forest regression |
+| `family_classifier_svm.yaml` | `data/protein_families.csv` with `sequence,family` | SVM classification |
+| `stability_head.yaml` | `data/stability_labels.csv` with `pdb_id,delta_g` and matching `data/stability/<pdb_id>.cif` files | Train an MLP on frozen OpenFold embeddings and evaluate held-out structures |
+| `kinase_finetune.yaml` | RCSB human kinase structures and OpenFold weights | LoRA structure fine-tuning |
+| `gpcr_quick.yaml` | RCSB GPCR structures and OpenFold weights | Partial structure fine-tuning |
+
+The SimpleFold kinase pilot has a dedicated runner. After preparing its records and split, run
+`python -m molfun.families.kinase.pilot --recipe recipes/kinase_pilot_lora.yaml train`
+for LoRA, or select `recipes/kinase_pilot.yaml` for full-trunk training.
+See the [SimpleFold setup guide](docs/setup/molfun-sf.md).
+
+#### Use your own measurements
+
+The three supervised recipes accept CSV or TSV. Each row represents one measurement.
+For stability, point the recipe at your table, target column and directory of structures.
+Run the same command without `--check-data` to train.
+
+```bash
+molfun run recipes/stability_head.yaml --data ensayos.csv \
+  --id-col estructura --target-col dg_medido --structures ./modelos --check-data
+```
+
+The reader matches IDs to PDB or mmCIF filenames in the directory. For files in
+multiple directories, include a `structure_path` column with paths relative to
+the table, or pass its name with `--structure-path-col`. For sequence recipes
+use `--sequence-col` and `--target-col`.
+
+Validation checks the columns, labels and required sequences or structure files
+before training. It reports row numbers for invalid records and checks that the
+requested holdout is possible. Rows sharing a supplied protein ID, sequence or
+resolved file stay together in the train/test split. Each measurement keeps its
+own label.
+
+```python
+from molfun.data.datasets import PropertyDataset
+from molfun.ml import PropertyHead
+
+data = PropertyDataset.from_csv(
+    "ensayos.csv", input_kind="structure", pdb_id_col="estructura",
+    target_col="dg_medido", pdb_dir="./modelos",
+)
+train, test = data.split(test_frac=0.2, seed=42)
+head = PropertyHead(head_type="linear", device="cuda").fit(train)
+predictions = head.predict(pdb_paths=test.pdb_paths)
+```
+
+With precomputed embeddings, use `head.fit(embeddings=X_train, y=y_train)`.
 
 ### Fine-Tune on Protein Structures (no labels needed)
 

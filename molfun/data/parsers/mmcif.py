@@ -73,7 +73,7 @@ class CIFParser(BaseStructureParser):
             return super().parse_file(path, storage_options)
 
         suffix = str(path).lower()
-        if suffix.endswith(".cif"):
+        if suffix.endswith((".cif", ".mmcif")):
             bp_parser = self._mmcif_cls(QUIET=True)
         else:
             bp_parser = self._pdb_cls(QUIET=True)
