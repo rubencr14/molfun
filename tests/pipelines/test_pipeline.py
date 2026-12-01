@@ -416,3 +416,16 @@ class TestBuiltInSteps:
         from molfun.pipelines.steps import push_step
         with pytest.raises(ValueError, match="checkpoint_path"):
             push_step({"repo": "user/model"})
+
+
+def test_recipe_split_uses_families_and_years():
+    from molfun.pipelines.steps import split_step
+
+    paths = [f"{i}.pdb" for i in range(6)]
+    families = ["a", "a", "b", "b", "c", "c"]
+    split = split_step({"pdb_paths": paths, "split_method": "by_family", "families": families})
+    for key in ("train_paths", "val_paths", "test_paths"):
+        assert len({families[paths.index(p)] for p in split[key]}) == 1
+    temporal = split_step({"pdb_paths": paths, "split_method": "temporal",
+                           "years": [2017, 2018, 2019, 2019, 2020, 2021]})
+    assert temporal["test_paths"] == paths[-2:]

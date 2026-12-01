@@ -13,9 +13,11 @@ steps:
     fn: molfun.pipelines.steps.load_dataset_step
     config:
       source: csv
+      input_kind: sequence
       targets_file: data/protein_families.csv   # your CSV here
       sequence_col: sequence
       target_col: family
+      categorical: true
 
   - name: featurize
     fn: molfun.pipelines.steps.featurize_step

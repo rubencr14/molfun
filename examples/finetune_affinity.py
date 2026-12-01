@@ -68,7 +68,7 @@ dataset = StructureDataset(
 # train_ds, val_ds, test_ds = DataSplitter.random(dataset, val_frac=0.15, test_frac=0.15)
 
 # Option B: Split by sequence identity — avoids data leakage from homologs
-# Requires MMseqs2 installed; falls back to random if missing
+# Requires MMseqs2 installed
 train_ds, val_ds, test_ds = DataSplitter.by_sequence_identity(
     dataset, threshold=0.3, val_frac=0.15, test_frac=0.15,
 )

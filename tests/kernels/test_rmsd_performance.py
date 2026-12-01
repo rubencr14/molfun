@@ -17,6 +17,11 @@ import time
 import pytest
 import torch
 import numpy as np
+
+if not torch.cuda.is_available():
+    pytest.skip("CUDA performance benchmark", allow_module_level=True)
+pytest.importorskip("triton")
+
 import mdtraj
 
 from molfun.analysis.md import MolfunAnalysis, TrajAnalysis, AnalysisMD

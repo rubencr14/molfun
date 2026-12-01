@@ -53,6 +53,7 @@ class AffinityDataset(Dataset):
         features_dir: str | Path | None = None,
         max_seq_len: int = 512,
         transform: Callable | None = None,
+        featurizer=None,
     ) -> AffinityDataset:
         """
         Build dataset from AffinityRecords + a directory of PDB/mmCIF files.
@@ -66,15 +67,24 @@ class AffinityDataset(Dataset):
             transform: Optional transform on feature dicts.
         """
         pdb_dir = Path(pdb_dir)
-        labels = {}
+        labels = []
         pdb_paths = []
 
         for rec in records:
             path = pdb_dir / f"{rec.pdb_id}.{fmt}"
+            if fmt == "auto":
+                path = next(
+                    (
+                        p
+                        for ext in ("cif", "pdb", "mmcif")
+                        if (p := pdb_dir / f"{rec.pdb_id}.{ext}").is_file()
+                    ),
+                    path,
+                )
             if not path.exists():
                 continue
             pdb_paths.append(path)
-            labels[rec.pdb_id] = rec.affinity
+            labels.append(rec.affinity)
 
         if not pdb_paths:
             raise FileNotFoundError(
@@ -88,6 +98,7 @@ class AffinityDataset(Dataset):
             features_dir=features_dir,
             max_seq_len=max_seq_len,
             transform=transform,
+            featurizer=featurizer,
         )
         return cls(ds)
 
@@ -102,6 +113,7 @@ class AffinityDataset(Dataset):
         features_dir: str | Path | None = None,
         max_seq_len: int = 512,
         transform: Callable | None = None,
+        featurizer=None,
     ) -> AffinityDataset:
         """Build dataset directly from a CSV file + PDB directory."""
         from molfun.data.sources.affinity import AffinityFetcher
@@ -118,6 +130,7 @@ class AffinityDataset(Dataset):
             features_dir=features_dir,
             max_seq_len=max_seq_len,
             transform=transform,
+            featurizer=featurizer,
         )
 
     # ------------------------------------------------------------------

@@ -185,7 +185,7 @@ def _run_model_benchmark(checkpoint, suite_name, data_dir, device, json_output):
     from molfun.models.structure import MolfunStructureModel
 
     typer.echo(f"Loading model from {checkpoint}...")
-    model = MolfunStructureModel.load(str(checkpoint), device=device)
+    model = MolfunStructureModel.from_checkpoint(str(checkpoint), device=device)
 
     suite_map = {
         "pdbbind": BenchmarkSuite.pdbbind,
@@ -231,7 +231,7 @@ def _run_inference_benchmark(checkpoint, device, sizes, warmup, repeats, json_ou
     from molfun.benchmarks.inference import InferenceBenchmark
     from molfun.models.structure import MolfunStructureModel
 
-    model = MolfunStructureModel.load(str(checkpoint), device=device)
+    model = MolfunStructureModel.from_checkpoint(str(checkpoint), device=device)
     seq_lengths = [int(s.strip()) for s in sizes.split(",")]
 
     bench = InferenceBenchmark(model, device=device, warmup=warmup, repeats=repeats)

@@ -40,8 +40,7 @@ class DataSplitter:
         rng = random.Random(seed)
         rng.shuffle(indices)
 
-        n_test = int(n * test_frac)
-        n_val = int(n * val_frac)
+        n_val, n_test = _holdout_sizes(n, val_frac, test_frac)
 
         test_idx = indices[:n_test]
         val_idx = indices[n_test : n_test + n_val]
@@ -57,13 +56,13 @@ class DataSplitter:
         test_frac: float = 0.1,
         seed: int = 42,
         mmseqs_path: str = "mmseqs",
+        allow_random_fallback: bool = False,
     ) -> tuple[Subset, Subset, Subset]:
         """
-        Split by sequence clustering so that no two sequences in different
-        splits share more than `threshold` identity.
+        Assign whole MMseqs2 clusters to splits using the requested identity threshold.
 
         Requires MMseqs2 installed (https://github.com/soedinglab/MMseqs2).
-        Falls back to random split if MMseqs2 is not available.
+        Set allow_random_fallback=True to explicitly permit a random split.
 
         Args:
             dataset: Must expose a `.sequences` property returning list[str].
@@ -75,12 +74,17 @@ class DataSplitter:
             mmseqs_path: Path to mmseqs binary.
         """
         sequences = dataset.sequences
-        if not sequences:
+        if not sequences or not all(sequences):
             raise ValueError("Dataset has no sequences for identity-based splitting.")
 
         try:
             clusters = _cluster_mmseqs(sequences, threshold, mmseqs_path)
-        except (FileNotFoundError, subprocess.CalledProcessError):
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            if not allow_random_fallback:
+                raise RuntimeError("Could not cluster sequences with MMseqs2") from exc
+            import warnings
+
+            warnings.warn("MMseqs2 failed; using the requested random fallback", stacklevel=2)
             return DataSplitter.random(dataset, val_frac, test_frac, seed)
 
         return _split_by_clusters(dataset, clusters, val_frac, test_frac, seed)
@@ -109,21 +113,30 @@ class DataSplitter:
             test_frac: Fraction of families for test (if auto-assigning).
             seed: Random seed.
         """
-        unique_families = sorted(set(families))
-        rng = random.Random(seed)
-
-        if val_families is None or test_families is None:
-            rng.shuffle(unique_families)
-            n_test = max(1, int(len(unique_families) * test_frac))
-            n_val = max(1, int(len(unique_families) * val_frac))
-            test_families = set(unique_families[:n_test])
-            val_families = set(unique_families[n_test : n_test + n_val])
+        if len(families) != len(dataset):
+            raise ValueError("Provide one family per structure")
+        available = set(families)
+        val = set(val_families or ())
+        test = set(test_families or ())
+        if val & test or (val | test) - available:
+            raise ValueError("Explicit holdouts must name disjoint families from the dataset")
+        n_val, n_test = _holdout_sizes(
+            len(available),
+            val_frac if val_families is None else 0,
+            test_frac if test_families is None else 0,
+        )
+        remaining = sorted(available - val - test)
+        if len(remaining) <= n_val + n_test:
+            raise ValueError("Too few families left for training")
+        random.Random(seed).shuffle(remaining)
+        test.update(remaining[:n_test])
+        val.update(remaining[n_test : n_test + n_val])
 
         train_idx, val_idx, test_idx = [], [], []
         for i, fam in enumerate(families):
-            if fam in test_families:
+            if fam in test:
                 test_idx.append(i)
-            elif fam in val_families:
+            elif fam in val:
                 val_idx.append(i)
             else:
                 train_idx.append(i)
@@ -151,6 +164,8 @@ class DataSplitter:
             test_cutoff: Year boundary for test.
         """
         train_idx, val_idx, test_idx = [], [], []
+        if len(years) != len(dataset) or val_cutoff > test_cutoff:
+            raise ValueError("Provide ordered year cutoffs and one year per structure")
         for i, y in enumerate(years):
             if y >= test_cutoff:
                 test_idx.append(i)
@@ -165,6 +180,16 @@ class DataSplitter:
 # ------------------------------------------------------------------
 # Internal: MMseqs2 clustering
 # ------------------------------------------------------------------
+
+
+def _holdout_sizes(n: int, val_frac: float, test_frac: float) -> tuple[int, int]:
+    if min(val_frac, test_frac) < 0 or val_frac + test_frac >= 1:
+        raise ValueError("Holdout fractions must be nonnegative and sum to less than one")
+    val = max(1, int(n * val_frac)) if val_frac else 0
+    test = max(1, int(n * test_frac)) if test_frac else 0
+    if n <= val + test:
+        raise ValueError("Too few independent samples or groups for the requested split")
+    return val, test
 
 
 def _cluster_mmseqs(
@@ -235,7 +260,9 @@ def _cluster_mmseqs(
     clusters = []
     for i in range(len(sequences)):
         key = f"seq_{i}"
-        clusters.append(member_to_cluster.get(key, i))
+        if key not in member_to_cluster:
+            raise ValueError(f"MMseqs2 returned no cluster for {key}")
+        clusters.append(member_to_cluster[key])
 
     return clusters
 
@@ -252,8 +279,7 @@ def _split_by_clusters(
     rng = random.Random(seed)
     rng.shuffle(unique)
 
-    n_test = max(1, int(len(unique) * test_frac))
-    n_val = max(1, int(len(unique) * val_frac))
+    n_val, n_test = _holdout_sizes(len(unique), val_frac, test_frac)
 
     test_clusters = set(unique[:n_test])
     val_clusters = set(unique[n_test : n_test + n_val])

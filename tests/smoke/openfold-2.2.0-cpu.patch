@@ -1,0 +1,29 @@
+--- a/openfold/model/primitives.py
++++ b/openfold/model/primitives.py
+@@ -517 +517 @@
+-        if use_memory_efficient_kernel:
++        if use_memory_efficient_kernel and q.is_cuda:
+--- a/openfold/model/structure_module.py
++++ b/openfold/model/structure_module.py
+@@ -47 +47,2 @@
+-attn_core_inplace_cuda = importlib.import_module("attn_core_inplace_cuda")
++def _cuda_extension():
++    return importlib.import_module("attn_core_inplace_cuda")
+@@ -435 +436 @@
+-        if (inplace_safe):
++        if inplace_safe and a.is_cuda:
+@@ -440 +441 @@
+-            attn_core_inplace_cuda.forward_(
++            _cuda_extension().forward_(
+--- a/openfold/utils/kernel/attention_core.py
++++ b/openfold/utils/kernel/attention_core.py
+@@ -20 +20,2 @@
+-attn_core_inplace_cuda = importlib.import_module("attn_core_inplace_cuda")
++def _cuda_extension():
++    return importlib.import_module("attn_core_inplace_cuda")
+@@ -47 +48 @@
+-        attn_core_inplace_cuda.forward_(
++        _cuda_extension().forward_(
+@@ -71 +72 @@
+-        attn_core_inplace_cuda.backward_(
++        _cuda_extension().backward_(

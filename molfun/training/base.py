@@ -15,6 +15,8 @@ from torch.utils.data import DataLoader
 
 from molfun.helpers.training import EMA, build_scheduler, to_device, unpack_batch
 
+_AMP_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16}
+
 
 class FinetuneStrategy(ABC):
     """
@@ -45,7 +47,11 @@ class FinetuneStrategy(ABC):
         amp: bool = True,
         early_stopping_patience: int = 0,
         loss_fn: str = "mse",
+        amp_dtype: str = "float16",
     ):
+        if amp_dtype not in _AMP_DTYPES:
+            raise ValueError(f"amp_dtype must be one of {sorted(_AMP_DTYPES)}, got {amp_dtype!r}")
+        self.amp_dtype = amp_dtype
         self.lr = lr
         self.weight_decay = weight_decay
         self.warmup_steps = warmup_steps
@@ -164,7 +170,11 @@ class FinetuneStrategy(ABC):
         groups = self.param_groups(model)
         optimizer = torch.optim.AdamW(groups, weight_decay=self.weight_decay)
 
-        steps_per_epoch = len(train_loader) // self.accumulation_steps
+        if self.accumulation_steps < 1 or len(train_loader) == 0:
+            raise ValueError("Training requires batches and positive accumulation_steps")
+        steps_per_epoch = (
+            len(train_loader) + self.accumulation_steps - 1
+        ) // self.accumulation_steps
         total_steps = steps_per_epoch * epochs
         scheduler = build_scheduler(
             optimizer,
@@ -174,7 +184,7 @@ class FinetuneStrategy(ABC):
             self.min_lr,
         )
 
-        scaler = torch.amp.GradScaler(enabled=self.amp)
+        scaler = self._make_scaler(model)
 
         all_params = [p for g in groups for p in g["params"]]
         if self.ema_decay > 0:
@@ -184,6 +194,7 @@ class FinetuneStrategy(ABC):
 
         # ── Resume from checkpoint ───────────────────────────────────
         start_epoch = 0
+        state = {}
         if resume_from is not None:
             resume_path = Path(resume_from)
             state = self._load_training_state(
@@ -205,10 +216,13 @@ class FinetuneStrategy(ABC):
         if tracker is not None and is_main:
             tracker.log_config(self.describe())
 
-        best_val = float("inf")
-        patience_counter = 0
+        best_val = state.get("best_val", float("inf"))
+        self._patience_counter = state.get("patience_counter", 0)
         history: list[dict] = []
         global_step = start_epoch * steps_per_epoch
+
+        if start_epoch >= epochs:
+            return history
 
         for epoch in range(start_epoch, epochs):
             if hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
@@ -228,6 +242,7 @@ class FinetuneStrategy(ABC):
                 global_step,
             )
 
+            model._head_trained = True
             metrics: dict = {
                 "epoch": epoch + 1,
                 "train_loss": train_loss,
@@ -243,7 +258,7 @@ class FinetuneStrategy(ABC):
                 # ── Save best model ──────────────────────────────────
                 if val_loss < best_val:
                     best_val = val_loss
-                    patience_counter = 0
+                    self._patience_counter = 0
                     if ckpt_root is not None and is_main:
                         self._save_training_state(
                             ckpt_root / "best",
@@ -253,12 +268,13 @@ class FinetuneStrategy(ABC):
                             scaler,
                             epoch + 1,
                             best_val,
+                            use_ema=True,
                         )
                 elif self.patience > 0:
-                    patience_counter += 1
+                    self._patience_counter += 1
 
                 if self.patience > 0:
-                    metrics["patience"] = patience_counter
+                    metrics["patience"] = self._patience_counter
 
             # ── Periodic checkpoint ──────────────────────────────────
             if (
@@ -294,7 +310,7 @@ class FinetuneStrategy(ABC):
                     flush=True,
                 )
 
-            if self.patience > 0 and patience_counter >= self.patience:
+            if self.patience > 0 and self._patience_counter >= self.patience:
                 if is_main:
                     print(f"  Early stopping at epoch {epoch + 1}")
                 break
@@ -317,8 +333,8 @@ class FinetuneStrategy(ABC):
     # Checkpoint save / load
     # ------------------------------------------------------------------
 
-    @staticmethod
     def _save_training_state(
+        self,
         path,
         model,
         optimizer,
@@ -326,6 +342,7 @@ class FinetuneStrategy(ABC):
         scaler,
         epoch: int,
         best_val: float,
+        use_ema: bool = False,
     ) -> None:
         """Save full training state for resuming."""
         from pathlib import Path
@@ -333,21 +350,33 @@ class FinetuneStrategy(ABC):
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
 
-        model.save(str(path))
+        live_params = None
+        if use_ema and self._ema is not None:
+            self._ema.apply()
+            try:
+                model.save(str(path))
+                live_params = self._ema.backup
+            finally:
+                self._ema.restore()
+        else:
+            model.save(str(path))
 
         torch.save(
             {
                 "epoch": epoch,
                 "best_val": best_val,
                 "optimizer": optimizer.state_dict(),
+                "ema": self._ema.state_dict() if self._ema is not None else None,
+                "live_params": live_params,
+                "patience_counter": self._patience_counter,
                 "scheduler": scheduler.state_dict(),
                 "scaler": scaler.state_dict(),
             },
             path / "training_state.pt",
         )
 
-    @staticmethod
     def _load_training_state(
+        self,
         path,
         model,
         optimizer,
@@ -364,6 +393,13 @@ class FinetuneStrategy(ABC):
         state_file = path / "training_state.pt"
         if state_file.exists():
             state = torch.load(state_file, map_location=model.device, weights_only=True)
+            if state.get("live_params") is not None:
+                params = [p for group in optimizer.param_groups for p in group["params"]]
+                with torch.no_grad():
+                    for p, value in zip(params, state["live_params"], strict=True):
+                        p.copy_(value)
+            if self._ema is not None and state.get("ema") is not None:
+                self._ema.load_state_dict(state["ema"])
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
             scaler.load_state_dict(state["scaler"])
@@ -420,13 +456,17 @@ class FinetuneStrategy(ABC):
             if mask is not None:
                 mask = mask.to(model.device)
 
-            with torch.amp.autocast("cuda", enabled=self.amp):
+            with self._autocast(model):
                 result = model.forward(batch, mask=mask)
                 losses = self._compute_loss(model, result["preds"], targets, batch)
-                loss = next(iter(losses.values())) / self.accumulation_steps
+                window_size = min(
+                    self.accumulation_steps,
+                    len(loader) - (i // self.accumulation_steps) * self.accumulation_steps,
+                )
+                loss = next(iter(losses.values())) / window_size
 
             scaler.scale(loss).backward()
-            total_loss += loss.item() * self.accumulation_steps
+            total_loss += loss.item() * window_size
             n_batches += 1
 
             if (i + 1) % self.accumulation_steps == 0 or (i + 1) == len(loader):
@@ -491,6 +531,30 @@ class FinetuneStrategy(ABC):
     # Summary
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Mixed precision
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _device_type(model) -> str:
+        return "cuda" if str(model.device).startswith("cuda") else "cpu"
+
+    def _amp_enabled(self, model) -> bool:
+        """AMP runs on CUDA in either dtype, and on CPU only in bfloat16."""
+        return self.amp and (self._device_type(model) == "cuda" or self.amp_dtype == "bfloat16")
+
+    def _make_scaler(self, model) -> torch.amp.GradScaler:
+        """Loss scaling is only needed for float16; bfloat16 has float32's range."""
+        enabled = self._amp_enabled(model) and self.amp_dtype == "float16"
+        return torch.amp.GradScaler(self._device_type(model), enabled=enabled)
+
+    def _autocast(self, model):
+        return torch.amp.autocast(
+            self._device_type(model),
+            dtype=_AMP_DTYPES[self.amp_dtype],
+            enabled=self._amp_enabled(model),
+        )
+
     def describe(self) -> dict:
         return {
             "strategy": type(self).__name__,
@@ -501,5 +565,6 @@ class FinetuneStrategy(ABC):
             "accumulation_steps": self.accumulation_steps,
             "grad_clip": self.grad_clip,
             "amp": self.amp,
+            "amp_dtype": self.amp_dtype,
             "early_stopping_patience": self.patience,
         }

@@ -65,7 +65,17 @@ class OpenFoldAdapter(BaseAdapter):
         if weights_path:
             state = torch.load(weights_path, map_location="cpu", weights_only=True)
             state = _remap_openfold_keys(state, model)
-            model.load_state_dict(state, strict=False)
+            missing, unused = model.load_state_dict(state, strict=False)
+            if missing and len(missing) == len(model.state_dict()):
+                raise ValueError("No OpenFold checkpoint tensors match this model")
+            if missing or unused:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "OpenFold checkpoint: %d missing and %d unused tensors",
+                    len(missing),
+                    len(unused),
+                )
         return model
 
     # ------------------------------------------------------------------
@@ -252,6 +262,10 @@ def _remap_openfold_keys(state: dict, model: nn.Module) -> dict:
             new_k,
         )
 
-        fixed[new_k] = v
+        single_key = new_k.replace(
+            "template_embedder.template_angle_embedder.",
+            "template_embedder.template_single_embedder.",
+        )
+        fixed[single_key if single_key in model_keys else new_k] = v
 
     return fixed

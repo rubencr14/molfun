@@ -170,36 +170,29 @@ class TestPredictProperties:
 
 
 class TestPredictAffinity:
-    @patch("molfun.predict._get_model")
-    def test_returns_expected_keys(self, mock_get):
-        model = MagicMock()
-        model.predict.return_value = _mock_trunk_output(L=5)
-        model.forward.return_value = {"preds": torch.tensor([[- 7.5]])}
-        model._featurize_sequence.return_value = {"aatype": torch.zeros(5)}
-        mock_get.return_value = model
-
+    def test_requires_fitted_checkpoint(self):
         from molfun.predict import predict_affinity
-        result = predict_affinity("ACDEF", ligand_smiles="CC(=O)O", device="cpu")
 
-        assert "binding_affinity_kcal" in result
-        assert "confidence" in result
-        assert "ligand_smiles" in result
-        assert "sequence_length" in result
-        assert result["ligand_smiles"] == "CC(=O)O"
-        assert result["sequence_length"] == 5
+        with pytest.raises(ValueError, match="checkpoint"):
+            predict_affinity("ACDEF", ligand_smiles="CCO")
 
-    @patch("molfun.predict._get_model")
-    def test_affinity_value(self, mock_get):
-        model = MagicMock()
-        model.predict.return_value = _mock_trunk_output(L=5)
-        model.forward.return_value = {"preds": torch.tensor([[-8.3]])}
-        model._featurize_sequence.return_value = {"aatype": torch.zeros(5)}
-        mock_get.return_value = model
-
+    @pytest.mark.parametrize("unit", ["pKd", "kcal/mol", None])
+    @patch("molfun.models.structure.MolfunStructureModel.from_checkpoint")
+    def test_reports_checkpoint_units(self, load, unit):
         from molfun.predict import predict_affinity
-        result = predict_affinity("ACDEF", ligand_smiles="c1ccccc1", device="cpu")
 
-        assert abs(result["binding_affinity_kcal"] - (-8.3)) < 0.01
+        model = load.return_value
+        model.name = "openfold"
+        model._head_name = "affinity"
+        model._head_trained = True
+        model.target_unit = unit
+        model.forward.return_value = {"preds": torch.tensor([3.5]), "trunk_output": _mock_trunk_output(L=5)}
+        result = predict_affinity("ACDEF", ligand_smiles="CCO", checkpoint="example")
+        assert result["binding_affinity"] == 3.5
+        assert result["unit"] == unit
+        assert result["ligand_aware"] is False
+        assert ("binding_affinity_kcal" in result) == (unit == "kcal/mol")
+        model.forward.assert_called_once()
 
 
 class TestModelCache:

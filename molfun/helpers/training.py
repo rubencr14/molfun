@@ -130,20 +130,25 @@ def unpack_batch(batch_data):
     if isinstance(batch_data, (list, tuple)):
         if len(batch_data) == 3:
             return batch_data[0], batch_data[1], batch_data[2]
-        features, targets = batch_data[0], batch_data[1]
-        mask = features.get("all_atom_mask") if isinstance(features, dict) else None
-        return features, targets, mask
+        features, targets = batch_data
+    elif isinstance(batch_data, dict):
+        targets = batch_data.get("labels")
+        features = {k: v for k, v in batch_data.items() if k != "labels"}
+    else:
+        raise ValueError(f"Unsupported batch format: {type(batch_data)}")
 
-    if isinstance(batch_data, dict):
-        targets = batch_data.pop("labels") if "labels" in batch_data else None
-        mask = batch_data.get("all_atom_mask") or batch_data.get("mask")
-        # Avoid tensor.__bool__ by using explicit None checks via .get()
-        mask = batch_data.get("all_atom_mask")
+    mask = None
+    if isinstance(features, dict):
+        mask = features.get("seq_mask")
+        if mask is not None and mask.ndim == 3:
+            mask = mask[..., -1]  # OpenFold recycling dimension
         if mask is None:
-            mask = batch_data.get("mask")
-        return batch_data, targets, mask
-
-    raise ValueError(f"Unsupported batch format: {type(batch_data)}")
+            mask = features.get("mask")
+        if mask is None:
+            mask = features.get("all_atom_mask")
+            if mask is not None and mask.ndim > 2:
+                mask = mask.flatten(2).any(dim=-1)
+    return features, targets, mask
 
 
 def to_device(batch, device):

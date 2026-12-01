@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from molfun.data.datasets.property import PropertyDataset
+
 # ------------------------------------------------------------------
 # Embedding extraction (backbone-agnostic)
 # ------------------------------------------------------------------
@@ -42,6 +44,7 @@ def extract_embeddings(
     pooling: str = "mean",
     device: str = "cpu",
     batch_size: int = 4,
+    max_seq_len: int = 256,
 ) -> np.ndarray:
     """
     Extract per-protein embeddings from a structure model backbone.
@@ -49,7 +52,7 @@ def extract_embeddings(
     Args:
         pdb_paths: Paths to PDB/CIF files.
         backbone: Model name ("openfold", "protenix", etc.).
-        layer: Which layer to extract ("last", "middle", or int).
+        layer: OpenFold exposes the final layer ("last").
         pooling: How to pool residue embeddings ("mean", "max", "cls").
         device: "cpu" or "cuda".
         batch_size: Batch size for inference.
@@ -58,7 +61,7 @@ def extract_embeddings(
         np.ndarray of shape [N, embedding_dim].
     """
     if backbone == "openfold":
-        return _extract_openfold(pdb_paths, layer, pooling, device, batch_size)
+        return _extract_openfold(pdb_paths, layer, pooling, device, batch_size, max_seq_len)
     else:
         raise ValueError(f"Unknown backbone '{backbone}'. Available: 'openfold'")
 
@@ -69,34 +72,45 @@ def _extract_openfold(
     pooling: str,
     device: str,
     batch_size: int,
+    max_seq_len: int,
 ) -> np.ndarray:
     """Extract embeddings from OpenFold."""
-    try:
-        from molfun.backends.openfold import OpenFoldAdapter
-    except ImportError:
-        raise ImportError(
-            "OpenFold backend not available. Install with: pip install molfun[openfold]"
-        )
+    import torch
 
-    adapter = OpenFoldAdapter(device=device)
-    adapter.load()
+    from molfun.backends.openfold import OpenFoldFeaturizer
+    from molfun.helpers.training import to_device
+    from molfun.models.structure import MolfunStructureModel
 
+    if layer != "last":
+        raise ValueError("OpenFold exposes the final single representation; use layer='last'")
+    if pooling not in {"mean", "max", "cls"}:
+        raise ValueError(f"Unknown pooling: {pooling!r}")
+    if batch_size < 1 or not len(pdb_paths):
+        raise ValueError("Provide at least one structure and a positive batch size")
+    model = MolfunStructureModel.from_pretrained("openfold", device=device)
+    featurizer = OpenFoldFeaturizer(model._config, max_seq_len=max_seq_len)
+    from torch.utils.data import DataLoader
+
+    from molfun.data.datasets.structure import StructureDataset, collate_structure_batch
+
+    dataset = StructureDataset(pdb_paths, featurizer=featurizer)
+    loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate_structure_batch)
     embeddings = []
-    for i in range(0, len(pdb_paths), batch_size):
-        batch_paths = pdb_paths[i : i + batch_size]
-        for path in batch_paths:
-            emb = adapter.embed(path, layer=layer)
-            if pooling == "mean":
-                pooled = emb.mean(axis=0)
-            elif pooling == "max":
-                pooled = emb.max(axis=0)
-            elif pooling == "cls":
-                pooled = emb[0]
-            else:
-                raise ValueError(f"Unknown pooling: '{pooling}'")
-            embeddings.append(pooled)
-
-    return np.vstack(embeddings)
+    with torch.inference_mode():
+        for batch, _ in loader:
+            batch = to_device(batch, device)
+            single = model.predict(batch).single_repr
+            valid = batch["seq_mask"][..., -1].bool()
+            for residues, mask in zip(single, valid):
+                residues = residues[mask]
+                if pooling == "mean":
+                    pooled = residues.mean(dim=0)
+                elif pooling == "max":
+                    pooled = residues.amax(dim=0)
+                else:
+                    pooled = residues[0]
+                embeddings.append(pooled.cpu().float().numpy())
+    return np.stack(embeddings)
 
 
 # ------------------------------------------------------------------
@@ -122,7 +136,7 @@ class PropertyHead:
             - "svm":     SVM (sklearn).
         task: "regression" or "classification".
         hidden_dims: Hidden layer sizes for MLP head (default [256, 128]).
-        layer: Backbone layer for embeddings ("last", "middle", etc.).
+        layer: Backbone layer for embeddings ("last" for OpenFold).
         pooling: Embedding pooling ("mean", "max", "cls").
         device: "cpu" or "cuda".
         **head_params: Extra params passed to the head constructor.
@@ -137,6 +151,7 @@ class PropertyHead:
         layer: str = "last",
         pooling: str = "mean",
         device: str = "cpu",
+        max_seq_len: int = 256,
         **head_params,
     ):
         self.backbone = backbone
@@ -146,6 +161,7 @@ class PropertyHead:
         self.layer = layer
         self.pooling = pooling
         self.device = device
+        self.max_seq_len = max_seq_len
         self.head_params = head_params
 
         self._head = None
@@ -153,15 +169,15 @@ class PropertyHead:
 
     def fit(
         self,
-        pdb_paths: list[str],
-        y,
+        pdb_paths: list[str] | PropertyDataset | None = None,
+        y=None,
         embeddings: np.ndarray | None = None,
     ):
         """
         Fit the head on structure embeddings.
 
         Args:
-            pdb_paths: Paths to PDB/CIF files (ignored if embeddings given).
+            pdb_paths: Structure paths or a PropertyDataset with targets.
             y: Target values.
             embeddings: Pre-computed embeddings [N, D].
                         If None, extracted from backbone.
@@ -169,6 +185,28 @@ class PropertyHead:
         Returns:
             self
         """
+        if isinstance(pdb_paths, PropertyDataset):
+            if y is not None:
+                raise ValueError("Pass targets in the dataset or as y, not both")
+            y = pdb_paths.targets
+            pdb_paths = pdb_paths.pdb_paths
+        if y is None:
+            raise ValueError("Provide y or a PropertyDataset with targets")
+        y = np.asarray(y)
+        inputs = embeddings if embeddings is not None else pdb_paths
+        if inputs is None or not len(inputs):
+            raise ValueError("Provide structure paths or embeddings")
+        if y.shape not in {(len(inputs),), (len(inputs), 1)}:
+            raise ValueError("Provide one target per input")
+        y = y.reshape(-1)
+        if self.task == "regression":
+            y = np.asarray(y, dtype=np.float64)
+            if not np.isfinite(y).all():
+                raise ValueError("Regression targets must be finite")
+        if embeddings is not None:
+            embeddings = np.asarray(embeddings)
+            if embeddings.ndim != 2 or not embeddings.shape[1] or not np.isfinite(embeddings).all():
+                raise ValueError("Provide a finite two-dimensional embedding matrix")
         if embeddings is None:
             embeddings = extract_embeddings(
                 pdb_paths,
@@ -176,9 +214,18 @@ class PropertyHead:
                 layer=self.layer,
                 pooling=self.pooling,
                 device=self.device,
+                max_seq_len=getattr(self, "max_seq_len", 256),
             )
 
-        y = np.asarray(y)
+        if self.head_type == "mlp" and self.task == "classification":
+            classes, encoded = np.unique(y, return_inverse=True)
+            n_classes = self.head_params.get("n_classes", len(classes))
+            if n_classes == len(classes):
+                self.classes_, y = classes, encoded
+            elif np.issubdtype(y.dtype, np.integer) and np.all((y >= 0) & (y < n_classes)):
+                self.classes_ = np.arange(n_classes)
+            else:
+                raise ValueError("n_classes must match the labels or cover their integer indices")
         self._head = self._build_head(embeddings.shape[1])
         self._fit_head(embeddings, y)
         self._fitted = True
@@ -211,6 +258,7 @@ class PropertyHead:
                 layer=self.layer,
                 pooling=self.pooling,
                 device=self.device,
+                max_seq_len=getattr(self, "max_seq_len", 256),
             )
 
         return self._predict_head(embeddings)
@@ -223,7 +271,7 @@ class PropertyHead:
             if self.task == "classification":
                 from sklearn.linear_model import LogisticRegression
 
-                return LogisticRegression(max_iter=1000, **self.head_params)
+                return LogisticRegression(**{"max_iter": 1000, **self.head_params})
             else:
                 from sklearn.linear_model import Ridge
 
@@ -232,22 +280,16 @@ class PropertyHead:
             if self.task == "classification":
                 from sklearn.ensemble import RandomForestClassifier
 
-                return RandomForestClassifier(
-                    n_estimators=self.head_params.pop("n_estimators", 500),
-                    **self.head_params,
-                )
+                return RandomForestClassifier(**{"n_estimators": 500, **self.head_params})
             else:
                 from sklearn.ensemble import RandomForestRegressor
 
-                return RandomForestRegressor(
-                    n_estimators=self.head_params.pop("n_estimators", 500),
-                    **self.head_params,
-                )
+                return RandomForestRegressor(**{"n_estimators": 500, **self.head_params})
         elif self.head_type == "svm":
             if self.task == "classification":
                 from sklearn.svm import SVC
 
-                return SVC(probability=True, **self.head_params)
+                return SVC(**{"probability": True, **self.head_params})
             else:
                 from sklearn.svm import SVR
 
@@ -266,7 +308,7 @@ class PropertyHead:
         for dim in self.hidden_dims:
             layers.extend([nn.Linear(prev, dim), nn.ReLU(), nn.Dropout(0.1)])
             prev = dim
-        out_dim = self.head_params.get("n_classes", 1)
+        out_dim = len(self.classes_) if self.task == "classification" else 1
         layers.append(nn.Linear(prev, out_dim))
         return nn.Sequential(*layers)
 
@@ -291,12 +333,11 @@ class PropertyHead:
         self._head = self._head.to(device)
 
         X_t = torch.tensor(X, dtype=torch.float32)
-        y_t = torch.tensor(y, dtype=torch.float32).unsqueeze(-1)
-
         if self.task == "classification":
             y_t = torch.tensor(y, dtype=torch.long)
             criterion = nn.CrossEntropyLoss()
         else:
+            y_t = torch.tensor(y, dtype=torch.float32).reshape(-1, 1)
             criterion = nn.MSELoss()
 
         dataset = TensorDataset(X_t, y_t)
@@ -336,7 +377,8 @@ class PropertyHead:
             out = self._head(X_t).cpu().numpy()
         if self.task == "regression":
             return out.squeeze(-1)
-        return out.argmax(axis=-1)
+        indices = out.argmax(axis=-1)
+        return self.classes_[indices] if hasattr(self, "classes_") else indices
 
     def describe(self) -> dict:
         return {

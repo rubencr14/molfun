@@ -125,6 +125,19 @@ class TestBackwardAlias:
 # ==================================================================
 
 
+@pytest.mark.parametrize("labels", [["kinase", "gpcr", "enzyme"], [10, 20, 40]])
+def test_mlp_recovers_original_class_labels_after_reload(labels, tmp_path):
+    features = np.eye(3, dtype=np.float32)
+    head = PropertyHead(head_type="mlp", task="classification", epochs=1, hidden_dims=[4])
+    head.fit([], labels, features)
+    expected = head.predict(embeddings=features)
+    assert set(expected) <= set(labels)
+    assert head._head[-1].out_features == len(labels)
+    path = tmp_path / "classification.joblib"
+    head.save(path)
+    np.testing.assert_array_equal(PropertyHead.load(path).predict(embeddings=features), expected)
+
+
 class TestPropertyHeadSklearn:
     def _make_data(self, n=50, dim=32):
         rng = np.random.RandomState(42)

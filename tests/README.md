@@ -24,6 +24,28 @@ pytest -m cuda
 pytest --cov=molfun --cov-report=html
 ```
 
+## Small recipe checks
+
+Run `pytest tests/smoke/test_recipes.py` for the CSV recipes using local synthetic labels.
+To include OpenFold, set `MOLFUN_SMOKE_CACHE` to a directory containing
+`weights/openfold/finetuning_ptm_2.pt` and the lowercase RCSB mmCIF files for
+1A9U, 1AQ1, 1HCK, 4BCO, 2RH1, 3EML, 3PBL and 4DKL. These cases use an
+OpenFold installation with working CPU attention, crop inputs to 12 residues, run
+one epoch and evaluate the reloaded artifacts. The smoke labels test execution only.
+Set `MOLFUN_SMOKE_DEVICE=cuda` to run the three OpenFold cases on an NVIDIA GPU.
+
+On a CPU-only Mac, OpenFold 2.2.0 imports its CUDA extension at startup. The
+included patch selects its existing PyTorch attention implementations on CPU.
+With the OpenFold Python dependencies installed, run the following from the
+Molfun checkout using a fresh OpenFold 2.2.0 source directory and the cache above.
+
+```bash
+export OPENFOLD_SRC=/path/to/openfold-2.2.0
+export MOLFUN_SMOKE_CACHE=/path/to/smoke-cache
+patch -d "$OPENFOLD_SRC" -p1 < tests/smoke/openfold-2.2.0-cpu.patch
+PYTHONPATH="$PWD:$OPENFOLD_SRC" OMP_NUM_THREADS=2 python -m pytest -q tests/smoke/test_recipes.py
+```
+
 ## Test Structure
 
 ### `test_bio_language_model.py`

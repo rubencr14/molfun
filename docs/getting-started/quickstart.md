@@ -101,31 +101,15 @@ Fine-tune a pretrained model on your own data using LoRA --- only a handful of l
 
 ## 3. Predict Binding Affinity
 
-Estimate how strongly a protein binds to a small-molecule ligand.
+Load an affinity checkpoint trained on protein representations. Record the label unit with
+`molfun affinity --target-unit` during training. The ligand SMILES is included as metadata.
 
-=== "Python"
+```python
+from molfun import predict_affinity
 
-    ```python
-    from molfun import predict_affinity
-
-    result = predict_affinity(
-        sequence="MKTVRQERLKSIVRILERSKEPVSGAQLAEELSVSRQVIVQDIAYLRSLGYNIVATPRGYVL",
-        ligand_smiles="CC(=O)Oc1ccccc1C(=O)O",  # aspirin
-        device="cpu",
-    )
-
-    print(f"Binding affinity: {result['binding_affinity_kcal']:.2f} kcal/mol")
-    print(f"Confidence: {result['confidence']:.2f}")
-    ```
-
-=== "CLI"
-
-    ```bash
-    molfun affinity \
-        --sequence "MKTVRQERLKSIVRILERSKEPVSGAQLAEELSVSRQVIVQDIAYLRSLGYNIVATPRGYVL" \
-        --ligand "CC(=O)Oc1ccccc1C(=O)O" \
-        --device cpu
-    ```
+result = predict_affinity(sequence, ligand_smiles="CCO", checkpoint="runs/affinity/checkpoint")
+print(result["binding_affinity"], result["unit"])
+```
 
 ---
 

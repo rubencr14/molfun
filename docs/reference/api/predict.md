@@ -17,8 +17,7 @@ props = predict_properties("MKFLILLFNILCLFPVLAADNH...", properties=["plddt", "di
 
 # Binding affinity
 affinity = predict_affinity(
-    protein_seq="MKFLILLFNILCLFPVLAADNH...",
-    ligand_sdf="ligand.sdf",
+    sequence=sequence, ligand_smiles="CCO", checkpoint="runs/affinity/checkpoint"
 )
 ```
 
@@ -105,29 +104,19 @@ ss    = props["secondary_structure"]  # (N_residues,) H/E/C labels
       show_source: false
       heading_level: 4
 
-Predict binding affinity between a protein and a ligand.
+Load the trained protein-only affinity head and report its value in the unit recorded during training.
+The ligand SMILES is returned as metadata. Structural confidence is the mean pLDDT of the protein.
 
 ```python
 from molfun import predict_affinity
 
 result = predict_affinity(
-    protein_seq="MKFLILLFNILCLFPVLAADNH...",
-    ligand_sdf="ligand.sdf",
-    model="openfold_v2",
+    sequence=sequence,
+    ligand_smiles="CCO",
+    checkpoint="runs/affinity/checkpoint",
 )
-
-print(f"Predicted pKd: {result.pkd:.2f}")
-print(f"Confidence: {result.confidence:.2f}")
+print(result["binding_affinity"], result["unit"])
 ```
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `protein_seq` | `str` | *required* | Protein amino acid sequence |
-| `ligand_sdf` | `str` | *required* | Path to ligand SDF file |
-| `model` | `str` | `"openfold_v2"` | Pretrained model name |
-| `device` | `str` | `"cpu"` | Compute device |
-
-**Returns:** Result object with `.pkd` (predicted pKd) and `.confidence`.
 
 ---
 

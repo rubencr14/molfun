@@ -293,6 +293,12 @@ class TestDataSplitter:
                 all_idx_of_fam = {i for i, f in enumerate(families) if f == fam}
                 assert all_idx_of_fam.issubset(set(split_subset.indices))
 
+    def test_by_family_honors_single_explicit_holdout(self):
+        families = ["a", "b", "c", "a", "d"]
+        train, val, test = DataSplitter.by_family(range(5), families, test_families={"a"})
+        assert test.indices == [0, 3]
+        assert train.indices and val.indices
+
     def test_temporal(self):
         ds = self._make_dataset(6)
         years = [2017, 2018, 2019, 2019, 2020, 2021]
@@ -908,3 +914,23 @@ class TestParallelDownload:
         assert paths[0].endswith("c.cif")
         assert paths[1].endswith("a.cif")
         assert paths[2].endswith("b.cif")
+
+
+def test_identity_split_requires_successful_clustering():
+    from types import SimpleNamespace
+
+    dataset = SimpleNamespace(sequences=["AAAA", "AAAA", "GGGG", "GGGG"])
+    with pytest.raises(RuntimeError, match="MMseqs2"):
+        DataSplitter.by_sequence_identity(dataset, mmseqs_path="/nonexistent/molfun-mmseqs")
+
+
+def test_unpack_openfold_masks_preserves_input():
+    from molfun.helpers.training import unpack_batch
+
+    features = {"labels": torch.ones(2), "seq_mask": torch.ones(2, 5, 1),
+                "all_atom_mask": torch.ones(2, 5, 37, 1)}
+    batch, targets, mask = unpack_batch(features)
+    assert targets is features["labels"]
+    assert "labels" not in batch
+    assert mask.shape == (2, 5)
+    assert unpack_batch(features)[1] is targets

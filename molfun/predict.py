@@ -10,7 +10,7 @@ Usage::
 
     coords = predict_structure("MKWVTFISLLLLFSSAYS")
     props  = predict_properties("MKWVTFISLLLLFSSAYS", ["stability", "solubility"])
-    aff    = predict_affinity("MKWVTFISLLLLFSSAYS", ligand_smiles="CC(=O)O")
+    aff    = predict_affinity("MKWVTFISLLLLFSSAYS", ligand_smiles="CC(=O)O", checkpoint="runs/affinity/checkpoint")
 """
 
 from __future__ import annotations
@@ -142,7 +142,7 @@ def predict_properties(
 
     - **Embedding-based** (uses structure model): stability, solubility,
       expression, immunogenicity, aggregation, thermostability.
-      Derived from backbone embeddings via learned projections.
+      Estimated by heuristics, listed in the result under heuristic_properties.
 
     Args:
         sequence: Amino acid sequence.
@@ -164,7 +164,7 @@ def predict_properties(
     if properties is None:
         properties = sorted(_SEQUENCE_PROPERTIES)
 
-    result: dict[str, float] = {}
+    result: dict = {}
 
     seq_props = [p for p in properties if p in _SEQUENCE_PROPERTIES]
     emb_props = [p for p in properties if p in _EMBEDDING_PROPERTIES]
@@ -178,6 +178,7 @@ def predict_properties(
 
     if emb_props:
         result.update(_compute_embedding_properties(sequence, emb_props, backend, device))
+        result["heuristic_properties"] = emb_props
 
     return result
 
@@ -192,73 +193,43 @@ def predict_affinity(
     ligand_smiles: str,
     backend: str = "openfold",
     device: str = "cpu",
-    single_dim: int = 384,
+    single_dim: int | None = None,
+    *,
+    checkpoint: str | None = None,
 ) -> dict:
+    """Score the protein with a fitted affinity checkpoint, in its training label units.
+
+    The ligand is recorded as input metadata. The current head uses protein features only.
+    Confidence is the mean structural pLDDT reported by the backend.
     """
-    Predict binding affinity between a protein and a small molecule.
+    import torch
 
-    Uses the structure model's single representation pooled over residues,
-    passed through a trained AffinityHead. The ligand SMILES is stored
-    in the result for reference but does not yet influence the prediction
-    (protein-only model — ligand-aware scoring is planned).
+    from molfun.models.structure import MolfunStructureModel
 
-    Args:
-        sequence: Protein amino acid sequence.
-        ligand_smiles: SMILES string of the ligand.
-        backend: Model backend.
-        device: "cpu" or "cuda".
-        single_dim: Dimension of the single representation (must match
-                    the pretrained model).
-
-    Returns:
-        Dict with keys:
-
-        - ``"binding_affinity_kcal"`` — predicted ΔG in kcal/mol
-        - ``"confidence"`` — confidence score (0–1) based on pLDDT
-        - ``"ligand_smiles"`` — input SMILES (echo)
-        - ``"sequence_length"`` — protein length
-
-    Usage::
-
-        result = predict_affinity(
-            "MKWVTFISLLLLFSSAYS",
-            ligand_smiles="CC(=O)O",
-            device="cuda",
+    if checkpoint is None:
+        raise ValueError("Provide checkpoint= pointing to a trained affinity model")
+    model = MolfunStructureModel.from_checkpoint(checkpoint, device=device)
+    if model._head_name != "affinity" or not model._head_trained or model.name != backend:
+        raise ValueError(
+            "The checkpoint must contain a trained affinity head for the selected backend"
         )
-        print(f"ΔG = {result['binding_affinity_kcal']:.1f} kcal/mol")
-    """
-    model = _get_model(
-        backend,
-        device,
-        head="affinity",
-        head_config={"single_dim": single_dim},
-    )
-
-    output = model.predict(sequence)
-    result_dict = model.forward(
-        model._featurize_sequence(sequence) if isinstance(sequence, str) else sequence
-    )
-
-    affinity_score = 0.0
-    if "preds" in result_dict:
-        import torch
-
-        preds = result_dict["preds"]
-        if isinstance(preds, torch.Tensor):
-            affinity_score = preds.detach().cpu().squeeze().item()
-
-    confidence = 0.0
-    if output.confidence is not None:
-        import torch
-
-        confidence = float(output.confidence.mean().detach().cpu().item())
-
-    return {
-        "binding_affinity_kcal": affinity_score,
-        "confidence": confidence,
+    if single_dim is not None and model._head_config.get("single_dim") != single_dim:
+        raise ValueError("single_dim differs from the checkpoint head configuration")
+    with torch.inference_mode():
+        output = model.forward(model._featurize_sequence(sequence))
+    value = output["preds"].item()
+    confidence = output["trunk_output"].confidence
+    result = {
+        "binding_affinity": value,
+        "unit": model.target_unit,
+        "ligand_aware": False,
+        "confidence": confidence.mean().item() if confidence is not None else None,
         "ligand_smiles": ligand_smiles,
         "sequence_length": len(sequence),
     }
+    if model.target_unit == "kcal/mol":
+        result["binding_affinity_kcal"] = value
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -428,9 +399,7 @@ def _compute_embedding_properties(
     Estimate properties from backbone embeddings.
 
     Uses the single representation from the structure model, mean-pooled
-    over residues, then applies simple learned projections.
-    When no trained head is available, falls back to a heuristic
-    score derived from the embedding norm and sequence composition.
+    over residues to compute heuristic scores from the embedding mean and sequence composition.
     """
     model = _get_model(backend, device)
     output = model.predict(sequence)
@@ -444,7 +413,6 @@ def _compute_embedding_properties(
         emb = single
 
     emb_np = emb.detach().cpu().float()
-    float(emb_np.norm().item())
     mean_val = float(emb_np.mean().item())
 
     seq_upper = sequence.upper()
