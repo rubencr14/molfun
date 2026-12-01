@@ -50,7 +50,9 @@ def load_klifs_table(master_csv: str | Path) -> pd.DataFrame:
     table = raw[list(_COLUMNS)].rename(columns=_COLUMNS).reset_index(drop=True)
     table["structure_id"] = table["structure_id"].astype(str)
     table["pdb"] = table["pdb"].str.lower()
-    table["alt"] = table["alt"].map(_text).astype(object)
-    table["dfg"] = table["dfg"].map(_label).astype(object)
-    table["ac_helix"] = table["ac_helix"].map(_label).astype(object)
+    for column, normalize in (("alt", _text), ("dfg", _label), ("ac_helix", _label)):
+        # Construct the object column directly so string inference preserves Python None.
+        table[column] = pd.Series(
+            [normalize(value) for value in table[column]], index=table.index, dtype=object
+        )
     return table
