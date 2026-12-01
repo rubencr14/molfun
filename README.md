@@ -4,9 +4,9 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](#installation)
-[![CUDA](https://img.shields.io/badge/CUDA-12%2B-green.svg)](#requirements)
+[![CUDA](https://img.shields.io/badge/CUDA-12%2B-green.svg)](#installation)
 
-**Molfun** is an open-source framework for **fine-tuning protein ML models** with a **modular, plug-and-play architecture** for research and experimentation. It provides a unified interface to adapt pre-trained structure prediction models (OpenFold/AlphaFold2, SimpleFold, and in the future ESMFold, Protenix, docking models, etc.) to specific tasks like binding affinity prediction, while making it easy to swap, combine, and extend every internal component — attention mechanisms, trunk blocks, structure modules, and embedders.
+**Molfun** is a Python framework and CLI for fine-tuning OpenFold and SimpleFold-100M, training protein property predictors, and building custom structure models. The [quick start](#quick-start) runs a sequence regression recipe on CPU. The [SimpleFold guide](docs/setup/molfun-sf.md) covers the generative kinase pilot on GPU.
 
 ---
 
@@ -22,8 +22,9 @@ Molfun handles all of this:
 from molfun.models.structure import MolfunStructureModel
 from molfun.training import LoRAFinetune
 
-model = MolfunStructureModel("openfold", config=cfg, weights="weights.pt",
-                             head="affinity", head_config={"single_dim": 384})
+model = MolfunStructureModel.from_pretrained(
+    "openfold", device="cuda", head="affinity", head_config={"single_dim": 384},
+)
 
 strategy = LoRAFinetune(rank=8, lr_lora=1e-4, lr_head=1e-3, ema_decay=0.999)
 history = model.fit(train_loader, val_loader, strategy=strategy, epochs=30)
@@ -49,14 +50,12 @@ model = ModelBuilder(
 
 The fine-tuning framework is the heart of Molfun. It is designed around **strategy classes** that encapsulate all the complexity of adapting a large pre-trained model to a downstream task.
 
-**Four strategies** cover the full spectrum from conservative to aggressive:
-
-| Strategy | Trainable Params | Best For | Key Idea |
-|----------|-----------------|----------|----------|
-| **HeadOnly** | ~50K (head only) | < 100 samples | Freeze everything, train a prediction head on top of frozen representations |
-| **LoRA** | ~600K (adapters + head) | 100 – 5K samples | Inject low-rank matrices into attention layers. 99.3% of the model stays frozen. |
-| **Partial** | ~5M (last N blocks + head) | 1K – 10K samples | Unfreeze the last N Evoformer blocks so the model can adapt its task-specific layers |
-| **Full** | ~93M (everything) | > 10K samples | Unfreeze all parameters with layer-wise LR decay to keep early layers stable |
+| Strategy | What trains | Example |
+|----------|-------------|---------|
+| Head-only | A trainable prediction head on frozen representations | OpenFold affinity regression |
+| LoRA | Low-rank adapters and any trainable head parameters | OpenFold structure fine-tuning or the SimpleFold kinase pilot |
+| Partial | Selected trunk blocks and configured task modules | OpenFold GPCR recipe |
+| Full | The trainable trunk and task head | SimpleFold-100M pilot with frozen ESM2-3B conditioning |
 
 Every strategy includes **warmup scheduling**, **cosine/linear LR decay**, **EMA** (exponential moving average for stable inference on small datasets), **gradient accumulation** (to simulate large batches on a single GPU), **gradient clipping**, **mixed precision**, and **early stopping**.
 
@@ -80,14 +79,7 @@ Three workflows are supported:
 - **Model building** — compose custom architectures declaratively with `ModelBuilder`
 
 ```python
-# Swap attention in a pre-trained OpenFold
-from molfun.modules.attention import FlashAttention
-model.swap_all(
-    pattern=r"msa_att",
-    factory=lambda name, old: FlashAttention(num_heads=8, head_dim=32),
-)
-
-# Or build a custom architecture from scratch
+from molfun.models.structure import MolfunStructureModel
 from molfun.modules.builder import ModelBuilder
 built = ModelBuilder(
     embedder="input",
@@ -113,10 +105,6 @@ Molfun provides Triton GPU kernels for geometric primitives that molecular ML pi
 | **Pairwise Distances** | GPU-native | Foundation for contact maps and graph construction |
 
 Additional Triton kernels for model internals: fused LayerNorm, GELU, fused linear+bias+residual.
-
-### 4. Pluggable Loss Registry
-
-Losses are first-class objects registered by name and fully decoupled from heads and training strategies.
 
 ### 4. Pluggable Loss Registry
 
@@ -177,7 +165,8 @@ Adding a new model requires implementing `BaseAdapter` (forward, freeze/unfreeze
 ```
 molfun/
 ├── models/          # MolfunStructureModel — unified model wrapper
-├── adapters/        # Backend adapters (OpenFold, future: ESMFold, ...)
+├── adapters/        # Shared adapter interface
+├── backends/        # OpenFold and SimpleFold adapters and input processing
 ├── modules/         # Pluggable components for research
 │   ├── attention/   #   Standard, Flash, Linear, Gated attention
 │   ├── blocks/      #   Evoformer, Pairformer, SimpleTransformer
@@ -187,16 +176,14 @@ molfun/
 │   ├── swapper.py   #   Runtime module replacement
 │   └── builder.py   #   Declarative model composition
 ├── training/        # Fine-tuning strategies (HeadOnly, LoRA, Partial, Full)
-├── peft/            # LoRA / IA3 injection (builtin + HuggingFace PEFT)
 ├── heads/           # Task heads (AffinityHead, StructureLossHead, ...)
 ├── losses/          # Loss registry: mse, mae, huber, pearson, openfold
 ├── helpers/         # Shared utilities: EMA, scheduler, batch helpers
-├── featurizers/     # OpenFoldFeaturizer — PDB/mmCIF → feature dict
+├── ml/              # Sequence estimators and property heads
 ├── data/            # Datasets, data sources, splits, MSA handling
 ├── kernels/         # Triton GPU kernels (RMSD, contact maps, distances, ...)
 ├── analysis/        # MD trajectory analysis (GPU-accelerated)
-├── cli/             # CLI entry point (molfun structure / affinity / info)
-└── api/             # FastAPI backend (dashboard integration)
+└── cli/             # CLI entry points for recipes, fine-tuning and evaluation
 
 docs/                # Guides (docs/openfold/run.md)
 tests/               # Unit + GPU integration tests
@@ -208,46 +195,48 @@ tests/               # Unit + GPU integration tests
 
 ### Installation
 
+From a Python 3.10+ environment, install the ML dependencies for the supervised recipes:
+
 ```bash
 git clone https://github.com/rubencr14/molfun.git
 cd molfun
-
-# Install Molfun (registers the `molfun` CLI command):
-pip install -e .
-
-# Install OpenFold (requires CUDA GPU):
-pip install torch --index-url https://download.pytorch.org/whl/cu124
-CC=/usr/bin/gcc-13 CXX=/usr/bin/g++-13 pip install git+https://github.com/aqlaboratory/openfold.git
-pip install dm-tree ml-collections biopython
-
-# Download pre-trained weights (~370 MB):
-mkdir -p ~/.molfun/weights
-wget -O ~/.molfun/weights/finetuning_ptm_2.pt \
-    https://huggingface.co/nz/openfold/resolve/main/finetuning_ptm_2.pt
-```
-
-### Verify Installation
-
-```bash
+python -m pip install -e ".[ml]"
 molfun info
 ```
 
-```
-Python    : 3.10.x
-PyTorch   : 2.x | CUDA 12.x
-GPU       : NVIDIA RTX 5090 | 31 GB VRAM
+### Run a first recipe on CPU
 
-Weights   : ~/.molfun/weights/finetuning_ptm_2.pt  [✓]
-OpenFold  : installed
+Save the following as `measurements.csv`. The sequences and values are synthetic examples for checking the workflow.
 
-Losses    : huber, mae, mse, openfold, pearson
-Heads     : affinity, structure
-Strategies: lora, partial, full, head_only
+```csv
+sequence,kd_nm
+ACDEFG,10
+MKVLTA,20
+GASVLI,30
+YFWTQL,40
+PEPTID,50
+NQSTAC,60
 ```
+
+```bash
+molfun run recipes/affinity_rf.yaml --data measurements.csv --check-data
+molfun run recipes/affinity_rf.yaml --data measurements.csv
+```
+
+The check reports six valid rows and six distinct proteins. Training saves the estimator to `runs/affinity_rf/model.joblib`. You can load the same model in Python:
+
+```python
+from molfun.ml import load_model
+
+model = load_model("runs/affinity_rf/model.joblib")
+predictions = model.predict(["ACDFVL"])
+```
+
+For structure training, install the relevant backend and weights using the [OpenFold instructions](docs/openfold/run.md) or the [SimpleFold environment guide](docs/setup/molfun-sf.md).
 
 ### YAML recipes
 
-Run a recipe with `molfun run recipes/<name>.yaml`. Add `--dry-run` to inspect its steps.
+Run any of the five pipeline recipes below with `molfun run recipes/<name>.yaml`. Add `--dry-run` to inspect its steps.
 Paths to CSVs, structures and outputs are relative to the working directory.
 
 | Recipe | Inputs | Task |
@@ -314,10 +303,7 @@ Or programmatically:
 from molfun.models.structure import MolfunStructureModel
 from molfun.training import LoRAFinetune
 
-model = MolfunStructureModel(
-    "openfold", config=cfg, weights="weights.pt",
-    head="structure", head_config={"loss_config": cfg.loss},
-)
+model = MolfunStructureModel.from_pretrained("openfold", device="cuda", head="structure")
 strategy = LoRAFinetune(rank=8, lr_lora=2e-4, ema_decay=0.999)
 history = model.fit(train_loader, val_loader, strategy=strategy, epochs=20)
 ```
@@ -331,9 +317,11 @@ molfun affinity data/pdbs/ --data data/pdbbind.csv --strategy lora --epochs 30
 Or programmatically:
 
 ```python
-model = MolfunStructureModel(
-    "openfold", config=cfg, weights="weights.pt",
-    head="affinity", head_config={"single_dim": 384},
+from molfun.models.structure import MolfunStructureModel
+from molfun.training import LoRAFinetune
+
+model = MolfunStructureModel.from_pretrained(
+    "openfold", device="cuda", head="affinity", head_config={"single_dim": 384},
 )
 strategy = LoRAFinetune(rank=8, lr_lora=1e-4, lr_head=1e-3, ema_decay=0.999)
 history = model.fit(train_loader, val_loader, strategy=strategy, epochs=30)
@@ -375,13 +363,22 @@ All four strategies verified with gradient flow tests on real OpenFold (93M para
 
 ## Tests
 
-```bash
-# Full test suite
-python -m pytest tests/ -v
+GitHub Actions runs Ruff and the CPU suite on Ubuntu with Python 3.10, 3.11 and 3.12. On 3.12 it also collects coverage. The build job checks the distributions, installs the wheel and runs `molfun info`. [CI workflow](.github/workflows/ci.yml)
 
-# Fine-tuning tests (mock + real GPU)
-python -m pytest tests/training/ tests/models/ -v
+To run the same pytest selection locally:
+
+```bash
+python -m pip install -e ".[dev,ml]"
+python -m pytest --ignore=tests/kernels --ignore=tests/agents -q
 ```
+
+The CPU jobs exercise the CLI, data validation, splits, checkpoints, kinase metrics, and the random forest and SVM recipes. GitHub-hosted CI skips tests that need CUDA, backend installations or cached weights. For the three OpenFold recipe runs on an NVIDIA GPU, prepare the [smoke-test fixtures](tests/README.md#small-recipe-checks) and run:
+
+```bash
+MOLFUN_SMOKE_CACHE=/path/to/fixtures MOLFUN_SMOKE_DEVICE=cuda python -m pytest -q tests/smoke/test_recipes.py
+```
+
+The [SimpleFold-100M GPU test](tests/backends/test_simplefold_real.py) checks loading the released weights. The full-trunk and LoRA training runs use the dedicated kinase pilot described above.
 
 ## License
 
